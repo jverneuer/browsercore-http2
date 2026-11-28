@@ -218,15 +218,21 @@ Contract:
   notify site — never in the frame-dispatch path, where an error is fatal for
   the whole connection (RFC 7540 §5.4.1) — that one request rejects with
   `ResponseHeadersHookError` (kind `"ResponseHeadersHookError"`, `cause` = the
-  thrown value, plus the `streamId`), and the stream stays open and keeps
-  consuming the rest of its response so flow control stays in sync. The next
-  request on the same connection succeeds.
+  thrown value — a non-`Error` throw is normalised to `new Error(String(value))`,
+  since `cause` is typed `Error | undefined` — plus the `streamId`), and the
+  stream stays open and keeps consuming the rest of its response so flow
+  control stays in sync. The next request on the same connection succeeds.
 
 ### How `request()` rejects when the connection dies before response headers
 
 Every statement below is verified against the code, not from memory. The
-connection's fatal path forwards the underlying error AS-IS — it never wraps
-or replaces it:
+fatal path keeps typed errors of this package — every `Http2Error` subclass
+plus `HpackError` — AS-IS, and keeps transport failures un-wrapped. The one
+normalisation: a wire-decode/dispatch error that is NOT already typed (for
+example the raw `RangeError` a truncated frame payload raises inside the
+frame decoder, which reads fixed-width fields without per-type length
+validation) is re-raised as `FrameParseError` with the original error as
+`cause`, so an untyped error never escapes the package's fatal path.
 
 | Trigger | Rejection | How to match |
 | --- | --- | --- |
@@ -234,8 +240,8 @@ or replaces it:
 | Peer `GOAWAY` covering the stream — and any `request()` started after a GOAWAY | `GoawayReceivedError` — `kind: "GoawayReceivedError"`, carries the frame's `lastStreamId`, `errorCode`, `debugData` | `instanceof` / `kind` |
 | Opt-in `prefacePing` hung check drains the connection | `Http2PingTimeoutError` — `kind: "PingTimeout"`, carries `idleMs`/`hungMs` | `instanceof` / `kind` |
 | Transport failure (socket error, reset, close) through the fatal path | **The underlying transport error, un-wrapped** — a plain `Error`, NOT an `Http2Error`, carrying NO `kind`. Match by `instanceof Error` plus message/identity | not an `Http2Error` |
-| Malformed inbound frame (fatal dispatch error) | `FrameParseError` — `kind: "FrameParseError"` | `instanceof` / `kind` |
-| Undecodable HPACK block (fatal dispatch error) | `HpackError` — `kind: "HpackError"`; defined in this package but NOT an `Http2Error` subclass | `instanceof` / `kind` |
+| Malformed inbound frame — payload fails frame decoding (e.g. truncated `RST_STREAM`/`PING`/`WINDOW_UPDATE` payload) or an untyped dispatch failure (fatal path) | `FrameParseError` — `kind: "FrameParseError"`; when the decoder raised a raw error (e.g. `RangeError` from a truncated payload) the original error is preserved as `cause` | `instanceof` / `kind` |
+| Undecodable HPACK block (fatal dispatch error) | `HpackError` — `kind: "HpackError"`; defined in this package but NOT an `Http2Error` subclass, and passed through as-is | `instanceof` / `kind` |
 | `request()` on a closing/closed connection | `ConnectionClosedError` — or `GoawayReceivedError` when a GOAWAY had been received | `instanceof` / `kind` |
 
 ## Dependency graph

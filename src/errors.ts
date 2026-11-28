@@ -233,7 +233,9 @@ export class MalformedHeadersError extends Http2Error {
  * dispatch path — a dispatch error is fatal for the whole connection per
  * RFC 7540 §5.4.1), rejects only this request with it, and leaves the stream
  * open so it keeps consuming the rest of its response. The original thrown
- * value is preserved as `cause`; the connection itself is unaffected.
+ * value is preserved as `cause` — a non-`Error` throw (a hook may throw any
+ * value) is normalised to `new Error(String(value))` first, because `cause`
+ * is typed `Error | undefined`; the connection itself is unaffected.
  */
 export class ResponseHeadersHookError extends Http2Error {
     public override readonly kind = "ResponseHeadersHookError" as const;

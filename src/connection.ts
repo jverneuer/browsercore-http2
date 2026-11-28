@@ -50,13 +50,15 @@ import {
     type PriorityFields,
 } from "./types.js";
 import { parseFrame, parseFrameHeader, serializeFrame, FRAME_HEADER_LENGTH } from "./frame/frame.js";
-import { HpackDecoder, HpackEncoder } from "./hpack/hpack.js";
+import { HpackDecoder, HpackEncoder, HpackError } from "./hpack/hpack.js";
 import type { HeaderField } from "./hpack/types.js";
 import { DEFAULT_TABLE_SIZE_LIMIT } from "./hpack/dynamic-table.js";
 import {
     SettingsAckTimeoutError,
     GoawayReceivedError,
     ConnectionClosedError,
+    FrameParseError,
+    Http2Error,
     Http2PingTimeoutError,
     InvalidOptionError,
 } from "./errors.js";
@@ -817,7 +819,17 @@ export class Http2ConnectionImpl implements Http2Connection {
         }
         // Stash any trailing bytes past this frame for the next call.
         this.readBuffer = frameBytes.subarray(total) as Bytes;
-        return parseFrame(frameBytes.subarray(0, total) as Bytes);
+        // Decode the frame body under the typed-error invariant: decodeFrame
+        // reads fixed-width fields without per-type length validation, so a
+        // hostile payload (e.g. a truncated RST_STREAM) raises a raw RangeError
+        // here. Normalising BEFORE the error leaves readOneFrame keeps the
+        // fatal path fully typed while the transport.read() awaits above stay
+        // outside this try and keep passing through un-wrapped.
+        try {
+            return parseFrame(frameBytes.subarray(0, total) as Bytes);
+        } catch (err) {
+            throw toTypedFatalError(err);
+        }
     }
 
     /**
@@ -838,8 +850,11 @@ export class Http2ConnectionImpl implements Http2Connection {
                     this.manager.dispatch(frame);
                 } catch (err) {
                     // A dispatch error (e.g. malformed HPACK) is fatal for the
-                    // connection per RFC 7540 §4.2 — GOAWAY + teardown.
-                    this.handleFatal(err instanceof Error ? err : new Error(String(err)));
+                    // connection per RFC 7540 §4.2 — GOAWAY + teardown. Typed
+                    // errors of the package pass through as-is; anything else
+                    // is normalised (toTypedFatalError) so the fatal path
+                    // never leaks an untyped error to a caller.
+                    this.handleFatal(toTypedFatalError(err));
                     return;
                 }
             }
@@ -896,6 +911,34 @@ export class Http2ConnectionImpl implements Http2Connection {
  */
 function toWirePseudoName(name: string): string {
     return name.startsWith(":") ? name : `:${name}`;
+}
+
+/**
+ * Normalise an error from the wire-decode/dispatch path for the fatal path.
+ *
+ * Errors this package already types — every `Http2Error` subclass plus the
+ * HPACK layer's `HpackError` — pass through AS-IS. Anything else is a parser
+ * assumption failing on hostile bytes (e.g. the raw `RangeError` a truncated
+ * RST_STREAM payload raises deep inside a DataView read — decodeFrame reads
+ * fixed-width fields without length validation), and per code-standards §16
+ * the package's fatal path must never hand a caller an untyped error a
+ * consumer cannot classify: it is normalised into `FrameParseError` ("a frame
+ * could not be parsed from the wire") with the original error as `cause`.
+ *
+ * Scope guard: this helper is used ONLY for errors produced by decoding or
+ * dispatching WIRE frames. Transport-read failures are not wire-decoder
+ * errors and keep passing through the read loop's outer catch UN-wrapped —
+ * a caller must be able to see the real socket/TLS error (see
+ * tests/error-masking.test.ts).
+ */
+function toTypedFatalError(err: unknown): Error {
+    if (err instanceof Error && (err instanceof Http2Error || err instanceof HpackError)) {
+        return err;
+    }
+    const cause = err instanceof Error ? err : new Error(String(err));
+    // Offset 0 = the failed frame's start within the bytes handed to the
+    // parser (a RangeError carries no byte position to record).
+    return new FrameParseError(0, { cause });
 }
 
 /** Concatenate two byte arrays. */
