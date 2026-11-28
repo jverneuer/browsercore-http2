@@ -117,11 +117,23 @@ for a while: before writing HEADERS — or a DATA frame with a non-empty
 payload — a session that has read no frame for 10 s first writes a PING and
 continues immediately without waiting for the ACK (Chromium
 net/spdy/spdy_session.cc, `MaybeSendPrefacePing`; 10 s idle =
-`kSpdyDefaultConnectionAtRiskOfLossSeconds`, 10 s hung =
+`kDefaultConnectionAtRiskOfLossSeconds`, 10 s hung =
 `kHungIntervalSeconds`). If nothing — neither the ACK nor any other frame —
 is read for 10 s after that PING, Chrome drains the session
 (`ERR_HTTP2_PING_FAILED`). This package never did, which is a visible wire
 difference from Chrome on the first request after an idle period.
+
+Two deliberate tightenings keep the mirror exact. First, this implements
+only the two request-path trigger points of `MaybeSendPrefacePing` (HEADERS
+and non-empty DATA): Chromium additionally calls it from the
+`CheckConnectionStatus` heartbeat (spdy_session.cc ≈ line 3359) that
+periodically pings for broken-connection detection on bidirectional-stream /
+WebSocket-style sessions — no such heartbeat is implemented here. Second,
+where Chromium's `OnPing` treats ANY PING ACK arriving while a ping is in
+flight as the answer to it, this implementation matches the ACK's opaque
+data against the in-flight ping's id — stricter, and deliberate, so a stray
+ACK (the echo of `ping()`'s random data, or a server-ping echo) can never
+clear the hung check.
 
 Enable the mirrored behaviour with the opt-in `prefacePing` option (0.2.16):
 

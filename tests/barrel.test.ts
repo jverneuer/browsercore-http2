@@ -32,6 +32,8 @@ describe("public API barrel (src/index.ts)", () => {
             "GoawayReceivedError",
             "RstStreamError",
             "SettingsAckTimeoutError",
+            "Http2PingTimeoutError",
+            "InvalidOptionError",
         ] as const) {
             expect(typeof api[k]).toBe("function");
         }

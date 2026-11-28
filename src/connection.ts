@@ -70,7 +70,7 @@ const DEFAULT_SETTINGS_ACK_TIMEOUT_MS = 5_000;
 
 /**
  * Default preface-PING idle threshold — Chromium's
- * kSpdyDefaultConnectionAtRiskOfLossSeconds (net/spdy/spdy_session.cc): after
+ * kDefaultConnectionAtRiskOfLossSeconds (net/spdy/spdy_session.cc:102): after
  * 10 s without reading a frame, Chrome pings before the next HEADERS/DATA.
  */
 const DEFAULT_PREFACE_PING_IDLE_MS = 10_000;
@@ -106,16 +106,19 @@ const PREFACE_PING_IDLE: PrefacePingState = { kind: "idle" };
 
 /**
  * The frames a preface PING may precede: a stream's HEADERS frame or a DATA
- * frame with a non-empty payload — exactly the writes Chrome checks
- * (MaybeSendPrefacePing). There is no `streamId !== 0` guard because this
- * package never emits HEADERS/DATA on stream 0 (a protocol violation), so
- * every frame reaching here is already a stream frame. The client preface
+ * frame with a non-empty payload — exactly the two request-path writes Chrome
+ * checks (MaybeSendPrefacePing). There is no `streamId !== 0` guard because
+ * this package never emits HEADERS/DATA on stream 0 (a protocol violation),
+ * so every frame reaching here is already a stream frame. The client preface
  * (SETTINGS, WINDOW_UPDATE, PRIORITY), PING/SETTINGS ACKs, PINGs and GOAWAY
- * are different types and never match. The zero-length-DATA arm of the length
- * check is unreachable through the public surface — `request()` folds
- * END_STREAM into HEADERS for an empty body and the flow-controlled send path
- * only emits non-empty chunks — but the `length > 0` condition is mandated by
- * the Chrome behaviour and kept explicit.
+ * are different types and never match.
+ *
+ * The `length > 0` guard is a defensive invariant: the stream layer never
+ * emits an empty DATA frame today (sendData drops empty payloads before
+ * queueing, so drainSendQueue can only emit non-empty chunks; and request()
+ * folds END_STREAM into HEADERS for an empty body), so the false arm of the
+ * length check is unreachable — it exists to keep the trigger correct if
+ * that ever changes.
  */
 function isPrefacePingTrigger(frame: Frame): boolean {
     return frame.type === FrameType.HEADERS || (frame.type === FrameType.DATA && frame.payload.length > 0);
@@ -149,6 +152,21 @@ function validatePrefacePingMs(option: string, value: number): number {
  * flight. The public `ping()` API and server-initiated PING answers are
  * untouched: they neither read nor write this state (an ACK for the public
  * ping's random opaque data cannot match the counter).
+ *
+ * Exactness vs Chromium 140.0.7339.100 (net/spdy/spdy_session.cc), two
+ * deliberate deviations so the mirror is honestly scoped:
+ * 1. Chromium calls MaybeSendPrefacePing from TWO places on the request path
+ *    (before HEADERS and before non-empty DATA) AND from the
+ *    CheckConnectionStatus heartbeat (spdy_session.cc ≈ line 3359) that
+ *    periodically pings to detect broken connections — that heartbeat applies
+ *    to bidirectional-stream/WebSocket-style sessions and is NOT mirrored
+ *    here: this controller implements only the two request-path trigger
+ *    points, no heartbeat.
+ * 2. Chromium's OnPing treats ANY PING ACK arriving while a ping is in
+ *    flight as the answer to it; this implementation instead matches the
+ *    ACK's opaque data against the in-flight ping's id — STRICTER, and
+ *    deliberate: a stray ACK (the echo of the public `ping()`'s random data,
+ *    or a server-ping echo) must not clear this controller's hung check.
  *
  * Disabled (option absent) → every method is a no-op, so call sites stay
  * branch-free and existing connections behave byte-for-byte as before.
@@ -291,7 +309,9 @@ class PrefacePingController {
 
 /**
  * Concrete HTTP/2 connection. The public surface matches the fixed
- * `Http2Connection` interface; internal state is kept on the instance.
+ * `Http2Connection` interface; internal state is kept on the instance — the
+ * one exception is `manager`, readable for white-box emitter-hygiene tests
+ * (see its doc comment).
  */
 export class Http2ConnectionImpl implements Http2Connection {
     public readonly id: Http2ConnectionId;
@@ -303,10 +323,25 @@ export class Http2ConnectionImpl implements Http2Connection {
     private readonly clock: Clock;
     /** Crypto provider for non-protocol randomness (e.g. PING opaque data). */
     private readonly provider: CryptoProvider;
-    /** Stream manager (emits connection-level signals via its private internal emitter). */
-    private readonly manager: StreamManager & EventProvider;
+    /**
+     * Stream manager (emits connection-level signals via its private internal
+     * emitter). Readable on the concrete class for white-box tests only
+     * (emitter-hygiene assertions, e.g. that no "pingAck" listener survives
+     * close) — it is NOT part of the `Http2Connection` interface; production
+     * callers go through the interface.
+     */
+    public readonly manager: StreamManager & EventProvider;
     /** Serializes + writes a frame to the transport. */
     private readonly sendFrame: (frame: Frame) => void;
+    /**
+     * The manager's "pingAck" listener, kept by reference so `close()`/fatal
+     * can remove EXACTLY this listener (identity-based `off`) without touching
+     * the manager's other internal signals — no listener of ours survives the
+     * connection. Registered in {@link startReadLoop}.
+     */
+    private readonly onManagerPingAck = (opaqueData: bigint): void => {
+        this.prefacePing.onPingAck(opaqueData);
+    };
 
     /** Set once the connection begins graceful shutdown (GOAWAY sent/received). */
     private closing = false;
@@ -486,8 +521,11 @@ export class Http2ConnectionImpl implements Http2Connection {
         } catch {
             // best-effort
         }
-        // Reject anything still in flight, then drop the transport.
+        // Reject anything still in flight, then drop the transport. No listener
+        // of ours survives: the pingAck registration is removed by identity so
+        // the manager's other internal signals are untouched.
         this.prefacePing.shutdown();
+        this.manager.off("pingAck", this.onManagerPingAck);
         this.manager.abortAll(new ConnectionClosedError());
         this.activeClientStreams.clear();
         this.drainSlotWaiters();
@@ -666,6 +704,7 @@ export class Http2ConnectionImpl implements Http2Connection {
         // connection — the shutdown also makes this path safe when the fatal
         // error IS the ping timeout (already left the awaiting state).
         this.prefacePing.shutdown();
+        this.manager.off("pingAck", this.onManagerPingAck);
         this.manager.abortAll(err);
         this.activeClientStreams.clear();
         this.drainSlotWaiters();
@@ -686,12 +725,9 @@ export class Http2ConnectionImpl implements Http2Connection {
         //   - "goaway": stop accepting new work.
         //   - "streamClosed": free a concurrency slot.
         //   - "headerTableSize": clamp the request encoder's dynamic table.
-        //   - "pingAck": clear an in-flight preface ping (matching data only).
-        // The manager's EventProvider surface types listeners as
-        // `(...args: unknown[]) => void`; narrow the args from `unknown` here.
-        this.manager.on("pingAck", (opaqueData: bigint) => {
-            this.prefacePing.onPingAck(opaqueData);
-        });
+        //   - "pingAck": clear an in-flight preface ping (matching data only;
+        //     kept by reference so close()/fatal can remove exactly it).
+        this.manager.on("pingAck", this.onManagerPingAck);
         this.manager.on("goaway", (lastStreamId: Http2StreamId, errorCode: number, debugData: Bytes) => {
             this.receivedGoaway = { lastStreamId, errorCode, debugData };
             this.closing = true;

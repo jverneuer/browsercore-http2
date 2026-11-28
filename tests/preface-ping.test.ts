@@ -26,6 +26,7 @@ import { encodeHeaders } from "../src/hpack/hpack.js";
 import {
     FrameType,
     Http2Settings,
+    Http2ConnectionImpl,
     type Clock,
     type Frame,
     type Http2Connection,
@@ -219,16 +220,18 @@ const GET = (path: string, body?: Uint8Array): Http2Request => ({
 async function startConnection(config: {
     clock: ManualClock;
     prefacePing?: PrefacePingOptions;
-}): Promise<{ peer: Peer; conn: Http2Connection; client: FakeTransport; server: FakeTransport }> {
+}): Promise<{ peer: Peer; conn: Http2ConnectionImpl; client: FakeTransport; server: FakeTransport }> {
     const { client, server } = createFakeTransportPair();
     const peer = startPeer(server);
-    const conn = await connectHttp2({
+    // connectHttp2 always constructs the concrete impl; the typed view is what
+    // white-box assertions in these tests read (e.g. manager listener counts).
+    const conn = (await connectHttp2({
         transport: client,
         crypto,
         events: createMockEventProvider(),
         clock: config.clock,
         ...(config.prefacePing === undefined ? {} : { prefacePing: config.prefacePing }),
-    });
+    })) as Http2ConnectionImpl;
     await peer.handshake;
     return { peer, conn, client, server };
 }
@@ -456,6 +459,8 @@ describe("preface PING (opt-in Chrome-style connection check)", () => {
         await tick();
         // Teardown wrote nothing further — the wire ends at PING + HEADERS.
         expect(seen.length).toBe(2);
+        // The FATAL path also removes the pingAck listener (same rule as close).
+        expect(conn.manager.listenerCount("pingAck")).toBe(0);
         // The dead connection refuses new work with the closed-connection error.
         await expect(conn.request(GET("/after-death"))).rejects.toBeInstanceOf(ConnectionClosedError);
         // close() post-fatal is a no-op; shut the transport to end the reader.
@@ -535,9 +540,14 @@ describe("preface PING (opt-in Chrome-style connection check)", () => {
         expect(seen[1]?.type).toBe(FrameType.HEADERS);
         // Hung check still armed (the manual clock holds exactly that timer).
         expect(clock.pendingTimers()).toBe(1);
+        // The pingAck listener is registered exactly once (white-box: the
+        // manager is exposed on the concrete class for this assertion).
+        expect(conn.manager.listenerCount("pingAck")).toBe(1);
         await conn.close();
-        // close() disarmed the hung check: no timer survives the connection.
+        // close() disarmed the hung check AND removed the pingAck listener:
+        // no timer and none of our listeners survive the connection.
         expect(clock.pendingTimers()).toBe(0);
+        expect(conn.manager.listenerCount("pingAck")).toBe(0);
         // The in-flight request was rejected by the close — NOT by a ping timeout.
         await expect(req).rejects.toBeInstanceOf(ConnectionClosedError);
         await settleUntil(() => seen.length >= 3); // drain close()'s own GOAWAY
@@ -733,6 +743,96 @@ describe("preface PING (opt-in Chrome-style connection check)", () => {
         expect(clock.pendingTimers()).toBe(0);
         await respond(peer.write, headers.streamId);
         expect((await req).statusCode).toBe(200);
+        await conn.close();
+        void client;
+    });
+});
+
+// ---------------------------------------------------------------------------
+// boundary pins — both comparisons in the controller are STRICT (`>`), and
+// these tests fail if either is mutated to its non-strict form:
+//   - idle: `now <= lastRead + idleMs` → no PING. At exactly idleMs the check
+//     is equal → no PING; one ms later it fires.
+//   - hung: `now > lastRead + hungMs` → teardown. At exactly hungMs of
+//     read-silence the check is equal → the connection SURVIVES.
+// ---------------------------------------------------------------------------
+
+describe("preface-ping boundaries (strict inequalities)", () => {
+    it("idle exactly idleMs: no PING — the first written frame is the request HEADERS", async () => {
+        const clock = createManualClock();
+        const { peer, conn, client } = await startConnection({
+            clock,
+            prefacePing: { idleMs: 100, hungMs: 60_000 },
+        });
+        // lastRead anchored at 0 by the handshake; advancing EXACTLY idleMs
+        // puts `now == lastRead + idleMs` — the strict check must not fire.
+        clock.advance(100);
+        const res = await requestAndRespond(peer, conn, "/exact-idle");
+        expect(res.statusCode).toBe(200);
+        await conn.close();
+        void client;
+    });
+
+    it("idle idleMs + 1: the PING (opaque 1n) is written immediately before HEADERS", async () => {
+        const clock = createManualClock();
+        const { peer, conn, client } = await startConnection({
+            clock,
+            prefacePing: { idleMs: 100, hungMs: 60_000 },
+        });
+        // One ms past the boundary the strict check fires — and only now.
+        clock.advance(101);
+        const req = conn.request(GET("/just-past"));
+        const ping = await peer.read();
+        expect(ping).toMatchObject({ type: FrameType.PING, flags: 0, streamId: 0, ack: false, opaqueData: 1n });
+        const headers = await peer.read();
+        expect(headers.type).toBe(FrameType.HEADERS);
+        await respond(peer.write, headers.streamId);
+        expect((await req).statusCode).toBe(200);
+        await conn.close();
+        void client;
+    });
+
+    it("hung exactly hungMs (read anchor at the ping instant): no teardown — and the check is one-shot", async () => {
+        // Construction that lands the hung fire EXACTLY on the boundary: the
+        // request is sent one ms after the handshake read (idleMs 0), so the
+        // PING is armed at monotonic 1, and the response is read at the SAME
+        // instant (no clock advance) — lastRead == arming instant == 1. The
+        // hung timer then fires at 1 + hungMs == lastRead + hungMs: equality.
+        // The strict comparison must NOT tear down there.
+        const clock = createManualClock();
+        const { peer, conn, client } = await startConnection({
+            clock,
+            prefacePing: { idleMs: 0, hungMs: 5_000 },
+        });
+        clock.advance(1);
+        const req = conn.request(GET("/boundary"));
+        expect(await peer.read()).toMatchObject({ type: FrameType.PING, ack: false, opaqueData: 1n });
+        const headers = await peer.read();
+        expect(headers.type).toBe(FrameType.HEADERS);
+        // Serve the response but do NOT ACK the ping — it stays in flight, so
+        // its hung check is what fires below. The reads anchor lastRead at 1.
+        await respond(peer.write, headers.streamId);
+        expect((await req).statusCode).toBe(200);
+        expect(clock.pendingTimers()).toBe(1); // hung check armed at 1 + 5000
+        clock.advance(5_000); // fires EXACTLY at lastRead + hungMs — equality
+        // Equality is not "past" the strict bound: the connection survives and
+        // the one-shot check consumed itself (the binding rule "armed only by
+        // sending a ping" means there is no re-evaluation, so hungMs + 1 here
+        // would NOT tear the connection down either — pinned below).
+        expect(clock.pendingTimers()).toBe(0);
+        clock.advance(1); // hungMs + 1 after the anchor — no pending check to fire
+        // The connection is still alive: a new request writes the NEXT preface
+        // PING (2n — the expired check cleared the in-flight state) and gets a
+        // normal response. A torn-down connection would reject instead.
+        const req2 = conn.request(GET("/survived"));
+        expect(await readFrameWhere(peer, isClientPing, "the post-boundary PING")).toMatchObject({
+            opaqueData: 2n,
+        });
+        const headers2 = await peer.read();
+        expect(headers2.type).toBe(FrameType.HEADERS);
+        await peer.write({ type: FrameType.PING, flags: 0x1, streamId: STREAM0, ack: true, opaqueData: 2n });
+        await respond(peer.write, headers2.streamId);
+        expect((await req2).statusCode).toBe(200);
         await conn.close();
         void client;
     });

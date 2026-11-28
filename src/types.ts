@@ -405,7 +405,8 @@ export const systemClock: Clock = {
 /**
  * Configuration for the optional Chrome-style preface-PING connection check
  * (Chromium 140 net/spdy/spdy_session.cc: MaybeSendPrefacePing /
- * WritePingFrame / CheckPingStatus).
+ * WritePingFrame / CheckPingStatus; idle default kDefaultConnectionAtRiskOfLossSeconds,
+ * hung default kHungIntervalSeconds).
  *
  * Absent/undefined → the check is OFF and connection behaviour is byte-for-byte
  * identical to before. Present (even `{}`) → ON with the documented defaults.
@@ -528,7 +529,7 @@ export interface Http2Options {
      *
      * Absent/undefined → OFF (zero change for existing callers); `{}` → ON
      * with both defaults (10 000 ms — Chromium's
-     * kSpdyDefaultConnectionAtRiskOfLossSeconds / kHungIntervalSeconds).
+     * kDefaultConnectionAtRiskOfLossSeconds / kHungIntervalSeconds).
      */
     readonly prefacePing?: PrefacePingOptions;
     /**
