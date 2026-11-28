@@ -182,7 +182,7 @@ adapts. The protocol state machines stay I/O-free so they're unit-testable.
 ```
 
 A package may only import from packages *below* it in this graph. No
-`@browsercore/*` package imports `node:*` builtins — runtime adapters are
+protocol package imports `node:*` builtins — runtime adapters are
 injected by browsersmith, the composition root.
 
 ## 19. Documentation: why, not what

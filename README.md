@@ -28,6 +28,7 @@ import { connectHttp2, Http2Settings, GoawayReceivedError } from "@browsercore/h
 
 const conn = await connectHttp2({
     transport,
+    crypto,
     events,
     initialSettings: { [Http2Settings.ENABLE_PUSH]: 0 },
 });
@@ -253,8 +254,7 @@ Contract:
 
 ### How `request()` rejects when the connection dies before response headers
 
-The
-fatal path keeps typed errors of this package — every `Http2Error` subclass
+The fatal path keeps typed errors of this package — every `Http2Error` subclass
 plus `HpackError` — AS-IS, and keeps transport failures un-wrapped. The one
 normalisation: a wire-decode/dispatch error that is NOT already typed (for
 example the raw `RangeError` a truncated frame payload raises inside the
@@ -278,7 +278,8 @@ validation) is re-raised as `FrameParseError` with the original error as
 @browsercore/http2
   ├─ @browsercore/transport
   ├─ @browsercore/contracts
-  └─ zod (wire-schema validation, src/schemas.ts)
+  ├─ zod (wire-schema validation, src/schemas.ts)
+  └─ @browsercore/crypto (declared in package.json, not imported by any module)
 ```
 
 `@browsercore/contracts` supplies the `EventProvider` interface the package
