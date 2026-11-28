@@ -24,12 +24,12 @@ a test double.
 ## Public API
 
 ```ts
-import { connectHttp2, GoawayReceivedError } from "@browsercore/http2";
+import { connectHttp2, Http2Settings, GoawayReceivedError } from "@browsercore/http2";
 
 const conn = await connectHttp2({
     transport,
     events,
-    initialSettings: { ENABLE_PUSH: 0 },
+    initialSettings: { [Http2Settings.ENABLE_PUSH]: 0 },
 });
 
 const res = await conn.request({
@@ -64,13 +64,36 @@ await conn.close();
 | `FlowControlError` | class | Send exceeded window |
 | `FrameParseError` | class | Malformed frame |
 | `SettingsAckTimeoutError` | class | SETTINGS ACK timed out |
-| `Http2PingTimeoutError` | class | Preface PING drew no read within `hungMs` — connection presumed dead |
+| `Http2PingTimeoutError` | class | Preface PING drew no read within `hungMs` — connection presumed dead (`kind: "PingTimeout"`, carries `idleMs`/`hungMs`) |
 | `InvalidOptionError` | class | An option value is invalid (raised at connect, before any byte is written) |
+| `ConnectionClosedError` | class | `request()`/`ping()` on a closing or closed connection |
+| `StreamClosedError` | class | Frames for, or a response expected from, an already-torn-down stream (carries `streamId`) |
+| `MalformedHeadersError` | class | Duplicate pseudo-header in a decoded header block (RFC 9113 §8.3; stream-local — the connection survives) |
 | `HpackEncoderOptions` | interface | HPACK encoder config (table size, Huffman toggle) |
 | `PrefacePingOptions` | interface | `prefacePing` option config (`idleMs`, `hungMs`) |
 | `EncodeHeadersOptions` | interface | `encodeHeaders()` options (indexing, Huffman, table size) |
 | `PriorityFrameSpec` | interface | PRIORITY frame spec for preface sequencing |
 | `generateHttp2GreaseValue()` | function | RFC 8701 GREASE value generator (0x?a?a pattern) |
+| `Http2ConnectionImpl` | class | Concrete `Http2Connection` implementation |
+| `Http2Options` | interface | Options for `connectHttp2()` (see below) |
+| `Http2Request` / `Http2Response` | interfaces | Request / response shapes (`Http2Response`: `statusCode`, `headers`, `body`) |
+| `Http2ConnectionId` / `Http2StreamId` | branded types | Opaque connection / stream identifiers |
+| `Http2Settings` | const object | SETTINGS id table (`HEADER_TABLE_SIZE` 0x1 … `MAX_HEADER_LIST_SIZE` 0x6, RFC 7540 §6.5.2) |
+| `Http2SettingsKey` / `Http2SettingsMap` | types | The settings-id union / a settings map keyed by it |
+| `StreamCloseReason` | discriminated union | Why a stream ended |
+| `FRAME_HEADER_LENGTH` / `DEFAULT_MAX_FRAME_SIZE` | consts | `9` (frame header bytes) / `16_384` (RFC 7540 default max frame size) |
+| `FrameHeader` | interface | Parsed frame header (type, flags, streamId, length) |
+| `parseFrame()` / `parseFrameHeader()` / `serializeFrame()` | functions | Frame wire codecs |
+| `HpackDecoder` / `HpackEncoder` | classes | The connection-scoped HPACK codec pair (RFC 7541 §4) |
+| `decodeHeaders()` / `encodeHeaders()` | functions | One-shot header-block decode / encode |
+| `HeaderField` / `HeaderBlock` / `DecodedHeaderPair` | types | HPACK field, header block, and ordered decoded pair |
+| `DecodedHeaders` / `DecodedHeadersImpl` | interface + class | Response header container: last-wins flat `ReadonlyMap` view plus `getHeaderValues(name)` (every value, wire order) |
+| `createStreamManager()` | function | Stream lifecycle, flow control and HPACK decode hub |
+| `Http2Stream` / `StreamManager` / `StreamManagerDeps` | interfaces | The stream-manager surface and its injected deps |
+| `DataFrame` / `HeadersFrame` / `PriorityFrame` / `RstStreamFrame` / `SettingsFrame` / `PushPromiseFrame` / `PingFrame` / `GoawayFrame` / `WindowUpdateFrame` / `ContinuationFrame` / `BaseFrame` | types | The typed frame variants behind `Frame` |
+| `Clock` / `TimerHandle` | re-export | The canonical `@browsercore/contracts` time contracts |
+| `systemClock` | const | Default `Clock` — the platform globals |
+| `createId()` / `assertNever()` | functions | Connection-id helper / discriminated-union exhaustiveness check |
 
 ## Browser impersonation
 
@@ -78,9 +101,16 @@ await conn.close();
 vector in the HTTP/2 wire fingerprint:
 
 ```ts
+import { connectHttp2 } from "@browsercore/http2";
+import type { Http2StreamId } from "@browsercore/http2";
+
+// Stream ids are branded: cast plain numbers at the boundary.
+const ID = (n: number): Http2StreamId => n as Http2StreamId;
+
 await connectHttp2({
     transport,
     crypto,
+    events,
     // SETTINGS frame: explicit id order + optional GREASE. Only listed ids
     // are emitted; unlisted settings are dropped (browsers send a fixed set).
     settingsOrder: [0x1, 0x3, 0x4, 0x5, 0x6],
@@ -241,7 +271,7 @@ validation) is re-raised as `FrameParseError` with the original error as
 | Opt-in `prefacePing` hung check drains the connection | `Http2PingTimeoutError` — `kind: "PingTimeout"`, carries `idleMs`/`hungMs` | `instanceof` / `kind` |
 | Transport failure (socket error, reset, close) through the fatal path | **The underlying transport error, un-wrapped** — a plain `Error`, NOT an `Http2Error`, carrying NO `kind`. Match by `instanceof Error` plus message/identity | not an `Http2Error` |
 | Malformed inbound frame — payload fails frame decoding (e.g. truncated `RST_STREAM`/`PING`/`WINDOW_UPDATE` payload) or an untyped dispatch failure (fatal path) | `FrameParseError` — `kind: "FrameParseError"`; when the decoder raised a raw error (e.g. `RangeError` from a truncated payload) the original error is preserved as `cause` | `instanceof` / `kind` |
-| Undecodable HPACK block (fatal dispatch error) | `HpackError` — `kind: "HpackError"`; defined in this package but NOT an `Http2Error` subclass, and passed through as-is | `instanceof` / `kind` |
+| Undecodable HPACK block (fatal dispatch error) | `HpackError` — `kind: "HpackError"`; defined in this package (`hpack/error.ts`, re-exported by the `hpack` barrel but not by the package barrel) and NOT an `Http2Error` subclass, passed through as-is | match by `kind` |
 | `request()` on a closing/closed connection | `ConnectionClosedError` — or `GoawayReceivedError` when a GOAWAY had been received | `instanceof` / `kind` |
 
 ## Dependency graph
