@@ -34,10 +34,18 @@ describe("public API barrel (src/index.ts)", () => {
             "SettingsAckTimeoutError",
             "Http2PingTimeoutError",
             "InvalidOptionError",
+            "ResponseHeadersHookError",
         ] as const) {
             expect(typeof api[k]).toBe("function");
         }
         expect(typeof api.createStreamManager).toBe("function");
+    });
+
+    it("exports OnResponseHeaders as a type only — no runtime binding", () => {
+        // The `onResponseHeaders` hook is a TYPES-only export (`type OnResponseHeaders`):
+        // it must stay absent from the runtime namespace, exactly like the other
+        // interface exports, so no caller can mistake it for a value.
+        expect(api).not.toHaveProperty("OnResponseHeaders");
     });
 
     it("exports the FrameType / Http2Settings constants", () => {

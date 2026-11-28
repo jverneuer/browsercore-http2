@@ -41,6 +41,7 @@ import {
     type Frame,
     type Http2Response,
     type Http2StreamId,
+    type OnResponseHeaders,
     type StreamState,
 } from "../types.js";
 import { HpackDecoder, type HeaderBlock } from "../hpack/hpack.js";
@@ -48,6 +49,7 @@ import { DEFAULT_MAX_FRAME_SIZE } from "../frame/frame.js";
 import {
     GoawayReceivedError,
     MalformedHeadersError,
+    ResponseHeadersHookError,
     RstStreamError,
     StreamClosedError,
 } from "../errors.js";
@@ -80,12 +82,17 @@ export interface StreamManager {
      * Register the response resolver for a client-opened stream. `resolve` is
      * called with the full `Http2Response` once response headers and END_STREAM
      * have both arrived; `reject` is called if the stream is reset, the
-     * connection goes away, or HPACK decode fails.
+     * connection goes away, or HPACK decode fails. `onResponseHeaders`, when
+     * given, is fired exactly once the moment the stream's first response
+     * HEADERS block decodes (Chromium's `HasReceivedResponse()` point); a
+     * throwing hook rejects the request with `ResponseHeadersHookError`
+     * without disturbing the stream or the connection.
      */
     expectResponse(
         streamId: Http2StreamId,
         resolve: (res: Http2Response) => void,
         reject: (err: Error) => void,
+        onResponseHeaders?: OnResponseHeaders,
     ): void;
 
     /** Effective peer MAX_CONCURRENT_STREAMS (updated via SETTINGS). */
@@ -175,6 +182,23 @@ export class ManagedStream implements Http2Stream {
     // --- request/response promise ---------------------------------------------
     public resolve: ((res: Http2Response) => void) | undefined;
     public reject: ((err: Error) => void) | undefined;
+
+    // --- onResponseHeaders hook -------------------------------------------------
+    /**
+     * The request's {@link OnResponseHeaders} observer, registered through
+     * `expectResponse`. Undefined when the request passed no hook — the notify
+     * step is then a no-op, so the hook-less path stays frame- and
+     * behaviour-identical. Push streams never register one, so PUSH_PROMISE
+     * header blocks can never trigger it.
+     */
+    public onResponseHeaders: OnResponseHeaders | undefined;
+    /**
+     * Exactly-once guard for {@link ManagedStream.onResponseHeaders}: one
+     * stream can decode response HEADERS twice (informational 1xx HEADERS
+     * followed by the final HEADERS — Chromium counts the 1xx as received),
+     * and the observer must observe the FIRST decoded block only.
+     */
+    public responseHeadersNotified = false;
 
     // --- push bookkeeping ------------------------------------------------------
     /** True for server-push streams (created by PUSH_PROMISE, even id). */
@@ -593,6 +617,51 @@ export function createStreamManager(
     }
 
     /**
+     * Reject a request's promise WITHOUT finalizing the stream: the record
+     * stays in the table, keeps consuming the rest of its response (and
+     * replenishing the peer's flow-control windows for it), and closes through
+     * the normal completion / RST_STREAM / GOAWAY paths. Used only for
+     * request-local failures that must not desync the connection mid-response.
+     * `resolve` deliberately stays registered — settling it after the
+     * rejection is a no-op for the already-rejected promise, but it is what
+     * drives `maybeResolveResponse`'s finalize step so the stream cannot leak.
+     */
+    function rejectStreamKeepOpen(stream: ManagedStream, err: Error): void {
+        const reject = stream.reject;
+        stream.reject = undefined;
+        reject?.(err);
+    }
+
+    /**
+     * Fire a request's `onResponseHeaders` observer exactly once — the moment
+     * its response HEADERS have decoded (Chromium's `HasReceivedResponse()`,
+     * which counts an informational 1xx HEADERS as received).
+     *
+     * A throwing observer is a REQUEST-local failure: the throw is caught HERE,
+     * at the notify site, so it can never escape into the frame-dispatch path
+     * (a dispatch error tears down the whole connection per RFC 7540 §5.4.1).
+     * The request rejects with `ResponseHeadersHookError` (cause = the thrown
+     * value) and the stream stays open via {@link rejectStreamKeepOpen} — the
+     * peer is mid-response and must be allowed to finish, or the connection's
+     * flow-control accounting would desync.
+     */
+    function notifyResponseHeaders(stream: ManagedStream): void {
+        if (stream.responseHeadersNotified || stream.onResponseHeaders === undefined) {
+            return;
+        }
+        stream.responseHeadersNotified = true;
+        try {
+            stream.onResponseHeaders();
+        } catch (err) {
+            // Non-Error throws are normalized to Error — errors.ts declares
+            // `cause` as `Error | undefined` (same normalization as the
+            // connection's read loop).
+            const cause = err instanceof Error ? err : new Error(String(err));
+            rejectStreamKeepOpen(stream, new ResponseHeadersHookError(stream.id, { cause }));
+        }
+    }
+
+    /**
      * Decode a stream's pending header block and attach it as the stream's
      * response headers. A STREAM-level assembly step: a duplicate pseudo-header
      * makes the block malformed (RFC 9113 §8.3), which rejects THIS stream
@@ -612,6 +681,10 @@ export function createStreamManager(
         }
         stream.responseHeaders = new DecodedHeadersImpl(decoded);
         stream.headersComplete = true;
+        // Notify AFTER the block is attached: a hook that throws must observe a
+        // stream whose headers are already consistent, and a malformed block
+        // (rejected above) correctly counts as "no response HEADERS arrived".
+        notifyResponseHeaders(stream);
         return true;
     }
 
@@ -898,6 +971,7 @@ export function createStreamManager(
         streamId: Http2StreamId,
         resolve: (res: Http2Response) => void,
         reject: (err: Error) => void,
+        onResponseHeaders?: OnResponseHeaders,
     ): void {
         const stream = streams.get(streamId);
         if (stream === undefined) {
@@ -906,6 +980,7 @@ export function createStreamManager(
         }
         stream.resolve = resolve;
         stream.reject = reject;
+        stream.onResponseHeaders = onResponseHeaders;
     }
 
     function abortAll(error: Error): void {

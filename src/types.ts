@@ -234,6 +234,22 @@ export interface Http2Connection {
     waitForSettingsAck(timeoutMs: number): Promise<void>;
 }
 
+/**
+ * Observer fired exactly once per request, synchronously, the moment the
+ * stream has decoded its response HEADERS — the point Chromium's
+ * `HasReceivedResponse()` marks (net/http/http_network_transaction.cc):
+ * an informational 1xx HEADERS already counts as "response received", so the
+ * hook fires on the 1xx and never again for the final HEADERS. It never fires
+ * when the stream ends or fails before any response HEADERS (RST_STREAM,
+ * connection death, malformed block) and never for the client's own request
+ * HEADERS. @browsercore/fetch uses it to tell a connection that died
+ * un-served (safe to resend transparently) from one that died after response
+ * headers arrived (not resendable) — `conn.request()` alone cannot express
+ * that difference because it only settles once the whole response is
+ * materialised.
+ */
+export type OnResponseHeaders = () => void;
+
 /** A request on an HTTP/2 stream. */
 export interface Http2Request {
     readonly method: string;
@@ -242,6 +258,14 @@ export interface Http2Request {
     readonly path: string;
     readonly headers: ReadonlyMap<string, string>;
     readonly body: Uint8Array | undefined;
+    /**
+     * Optional {@link OnResponseHeaders} observer for this request. Absent →
+     * zero behaviour change (no extra frames, no extra state transitions).
+     * A throwing observer never breaks the connection: the request rejects
+     * with `ResponseHeadersHookError` and the stream keeps consuming its
+     * response so flow control stays in sync.
+     */
+    readonly onResponseHeaders?: OnResponseHeaders;
 }
 
 /** A single decoded header pair, in wire order (no HPACK indexing detail). */
