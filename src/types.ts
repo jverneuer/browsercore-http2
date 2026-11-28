@@ -402,6 +402,24 @@ export const systemClock: Clock = {
     },
 };
 
+/**
+ * Configuration for the optional Chrome-style preface-PING connection check
+ * (Chromium 140 net/spdy/spdy_session.cc: MaybeSendPrefacePing /
+ * WritePingFrame / CheckPingStatus).
+ *
+ * Absent/undefined → the check is OFF and connection behaviour is byte-for-byte
+ * identical to before. Present (even `{}`) → ON with the documented defaults.
+ * Both values must be non-negative finite numbers of milliseconds — anything
+ * else makes `connectHttp2` reject with `InvalidOptionError` before any byte
+ * is written.
+ */
+export interface PrefacePingOptions {
+    /** Send a PING before HEADERS/DATA when no frame was read for this long. Default 10_000 ms. */
+    readonly idleMs?: number;
+    /** Treat the connection as dead when nothing is read for this long after the PING. Default 10_000 ms. */
+    readonly hungMs?: number;
+}
+
 /** Options for {@link connectHttp2}. */
 export interface Http2Options {
     /** The underlying byte-stream transport (already connected). */
@@ -489,6 +507,30 @@ export interface Http2Options {
      * Default false (safe default — no-indexing literals).
      */
     readonly hpackIndexing?: boolean;
+
+    // --- optional Chrome-style connection check ------------------------------
+
+    /**
+     * Opt-in Chrome-style preface-PING connection check — mirrors Chromium's
+     * MaybeSendPrefacePing so a request sent after an idle period is preceded
+     * by the same frame a real browser would send. Before the connection
+     * writes a stream's HEADERS frame or a DATA frame with a non-empty
+     * payload, if no frame has been READ for `idleMs` it first writes a PING
+     * (stream 0, flags 0, opaque data = a per-connection counter starting at
+     * 1, incremented for each such PING) and continues immediately — it does
+     * NOT wait for the ACK. Any inbound frame (SETTINGS, PING ACK, DATA,
+     * WINDOW_UPDATE, …) counts as read activity; writes never count. If
+     * nothing is read for `hungMs` after the PING, the connection is torn
+     * down through the fatal path and every in-flight request rejects with
+     * `Http2PingTimeoutError` (Chromium's ERR_HTTP2_PING_FAILED). At most one
+     * such PING is in flight; its matching ACK disarms the hung check; the
+     * public `ping()` API and server-initiated PING answers are unaffected.
+     *
+     * Absent/undefined → OFF (zero change for existing callers); `{}` → ON
+     * with both defaults (10 000 ms — Chromium's
+     * kSpdyDefaultConnectionAtRiskOfLossSeconds / kHungIntervalSeconds).
+     */
+    readonly prefacePing?: PrefacePingOptions;
     /**
      * Event provider for connection-level signals (SETTINGS ACK, PING ACK,
      * GOAWAY, stream lifecycle). Injected by the application entrypoint

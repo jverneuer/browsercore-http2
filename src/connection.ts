@@ -13,6 +13,11 @@
  *      arrives, or `SettingsAckTimeoutError` fires after the configured timeout.
  *   4. `request()` opens an odd-numbered stream, sends HEADERS (+ DATA), and
  *      resolves with the response once response HEADERS and END_STREAM arrive.
+ *   5. Optional (opt-in `prefacePing`): before a stream's HEADERS frame or a
+ *      non-empty DATA frame, if no frame has been READ for `idleMs` a PING is
+ *      written first and the frame follows immediately (Chrome
+ *      MaybeSendPrefacePing); if nothing is then read for `hungMs` the
+ *      connection is torn down with `Http2PingTimeoutError`.
  *
  * Concurrency: outbound streams are bounded by the peer's MAX_CONCURRENT_STREAMS
  * (from SETTINGS). `request()` waits for a slot to free before opening a new
@@ -28,7 +33,7 @@
  *   - PRIORITY frames are accepted but do not reorder the send queue.
  */
 
-import type { Clock, CryptoProvider, EventProvider } from "@browsercore/contracts";
+import type { Clock, CryptoProvider, EventProvider, TimerHandle } from "@browsercore/contracts";
 import {
     FrameType,
     Http2Settings,
@@ -41,6 +46,7 @@ import {
     type Http2Response,
     type Http2SettingsMap,
     type Http2StreamId,
+    type PrefacePingOptions,
     type PriorityFields,
 } from "./types.js";
 import { parseFrame, parseFrameHeader, serializeFrame, FRAME_HEADER_LENGTH } from "./frame/frame.js";
@@ -51,6 +57,8 @@ import {
     SettingsAckTimeoutError,
     GoawayReceivedError,
     ConnectionClosedError,
+    Http2PingTimeoutError,
+    InvalidOptionError,
 } from "./errors.js";
 import { createStreamManager, type StreamManager } from "./stream/stream.js";
 
@@ -60,11 +68,226 @@ const CLIENT_PREFACE = new TextEncoder().encode("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\
 /** Default SETTINGS ACK timeout (ms). */
 const DEFAULT_SETTINGS_ACK_TIMEOUT_MS = 5_000;
 
+/**
+ * Default preface-PING idle threshold — Chromium's
+ * kSpdyDefaultConnectionAtRiskOfLossSeconds (net/spdy/spdy_session.cc): after
+ * 10 s without reading a frame, Chrome pings before the next HEADERS/DATA.
+ */
+const DEFAULT_PREFACE_PING_IDLE_MS = 10_000;
+
+/**
+ * Default preface-PING hung threshold — Chromium's kHungIntervalSeconds: a
+ * PING that draws no read for 10 s marks the session dead (ERR_HTTP2_PING_FAILED).
+ */
+const DEFAULT_PREFACE_PING_HUNG_MS = 10_000;
+
 /** Empty byte array constant for optional debug data. */
 const EMPTY_BYTES = new Uint8Array(0);
 
 /** Byte type alias matching the `Uint8Array` wire signatures. */
 type Bytes = Uint8Array;
+
+/**
+ * State of the optional Chrome-style preface-PING check.
+ *
+ * ONE discriminated union instead of two nullable fields ("in-flight ping" +
+ * "pending hung timer") because Chrome keeps at most one such ping in flight
+ * and arms its hung check exactly when that ping is written: the awaiting
+ * state models the ping AND its timer together, so the paired lifecycle
+ * (armed only by sending, cleared together on ACK/close/expiry) is
+ * unrepresentable to desync.
+ */
+type PrefacePingState =
+    | { readonly kind: "idle" }
+    | { readonly kind: "awaitingAck"; readonly opaqueData: bigint; readonly hungTimer: TimerHandle };
+
+/** Shared idle-state value — the check holds no timer and awaits no ACK. */
+const PREFACE_PING_IDLE: PrefacePingState = { kind: "idle" };
+
+/**
+ * The frames a preface PING may precede: a stream's HEADERS frame or a DATA
+ * frame with a non-empty payload — exactly the writes Chrome checks
+ * (MaybeSendPrefacePing). There is no `streamId !== 0` guard because this
+ * package never emits HEADERS/DATA on stream 0 (a protocol violation), so
+ * every frame reaching here is already a stream frame. The client preface
+ * (SETTINGS, WINDOW_UPDATE, PRIORITY), PING/SETTINGS ACKs, PINGs and GOAWAY
+ * are different types and never match. The zero-length-DATA arm of the length
+ * check is unreachable through the public surface — `request()` folds
+ * END_STREAM into HEADERS for an empty body and the flow-controlled send path
+ * only emits non-empty chunks — but the `length > 0` condition is mandated by
+ * the Chrome behaviour and kept explicit.
+ */
+function isPrefacePingTrigger(frame: Frame): boolean {
+    return frame.type === FrameType.HEADERS || (frame.type === FrameType.DATA && frame.payload.length > 0);
+}
+
+/**
+ * Validate one `prefacePing` duration. Values come from the options boundary,
+ * so anything that is not a non-negative finite number is a typed
+ * `InvalidOptionError` at connect — never a silently misbehaving timer.
+ */
+function validatePrefacePingMs(option: string, value: number): number {
+    if (!Number.isFinite(value) || value < 0) {
+        throw new InvalidOptionError(option, value, "a non-negative finite number of milliseconds");
+    }
+    return value;
+}
+
+/**
+ * Chrome-style preface-PING controller (Chromium 140
+ * net/spdy/spdy_session.cc: MaybeSendPrefacePing / WritePingFrame /
+ * CheckPingStatus), created per connection by {@link connectHttp2}.
+ *
+ * Behaviour: before the connection writes a stream's HEADERS frame or a
+ * non-empty DATA frame, if no frame has been READ for `idleMs` it writes a
+ * PING (stream 0, flags 0, opaque data = per-connection counter starting at 1,
+ * incremented per non-ACK preface PING) and continues immediately — the ACK is
+ * never waited for. Any inbound frame refreshes the last-read time (writes
+ * never do). If nothing is read for `hungMs` after the PING, the connection is
+ * torn down through the fatal path with {@link Http2PingTimeoutError}; a
+ * matching PING ACK disarms the hung check. At most one such PING is in
+ * flight. The public `ping()` API and server-initiated PING answers are
+ * untouched: they neither read nor write this state (an ACK for the public
+ * ping's random opaque data cannot match the counter).
+ *
+ * Disabled (option absent) → every method is a no-op, so call sites stay
+ * branch-free and existing connections behave byte-for-byte as before.
+ */
+class PrefacePingController {
+    private readonly clock: Clock;
+    private readonly enabled: boolean;
+    private readonly idleMs: number;
+    private readonly hungMs: number;
+    /**
+     * Monotonic ms of the last frame the read loop consumed. Set when the read
+     * loop starts, after every frame it reads, and never by a write — Chrome
+     * counts only reads towards liveness.
+     */
+    private lastReadMs: number;
+    /** Opaque data of the NEXT preface PING — Chrome starts at 1, one per non-ACK PING. */
+    private nextPingId = 1n;
+    private state: PrefacePingState = PREFACE_PING_IDLE;
+    /**
+     * The connection's fatal teardown path, wired by `bindFatal` in the
+     * connection constructor — before the first PING can possibly be sent (no
+     * timer is armed until then). The no-op default exists only so the field
+     * carries no null-state.
+     */
+    private fatal: (err: Http2PingTimeoutError) => void = () => {};
+
+    public constructor(config: PrefacePingOptions | undefined, clock: Clock) {
+        this.clock = clock;
+        // Anchor last-read at construction; startReadLoop re-anchors when the
+        // read loop actually starts (the spec-mandated read-loop-start point).
+        this.lastReadMs = clock.monotonic();
+        if (config === undefined) {
+            // The feature is OFF unless enabled: no writes, no timers.
+            this.enabled = false;
+            this.idleMs = 0;
+            this.hungMs = 0;
+            return;
+        }
+        this.enabled = true;
+        this.idleMs =
+            config.idleMs === undefined
+                ? DEFAULT_PREFACE_PING_IDLE_MS
+                : validatePrefacePingMs("prefacePing.idleMs", config.idleMs);
+        this.hungMs =
+            config.hungMs === undefined
+                ? DEFAULT_PREFACE_PING_HUNG_MS
+                : validatePrefacePingMs("prefacePing.hungMs", config.hungMs);
+    }
+
+    /** Wire the fatal path (called once, from the connection constructor). */
+    public bindFatal(fatal: (err: Http2PingTimeoutError) => void): void {
+        this.fatal = fatal;
+    }
+
+    /** Record read activity — any inbound frame counts (Chrome CheckPingStatus). */
+    public noteReadActivity(): void {
+        this.lastReadMs = this.clock.monotonic();
+    }
+
+    /**
+     * Chrome MaybeSendPrefacePing: consult before writing a frame on behalf of
+     * a stream. When the check is enabled, idle past `idleMs`, and no preface
+     * ping is in flight, `@returns` the PING frame the caller must write
+     * immediately BEFORE `frame`; otherwise `undefined` (write `frame` alone).
+     */
+    public pingBefore(frame: Frame): Frame | undefined {
+        if (!this.enabled) {
+            return undefined;
+        }
+        if (!isPrefacePingTrigger(frame)) {
+            return undefined;
+        }
+        if (this.state.kind === "awaitingAck") {
+            // At most one preface ping in flight (Chrome): the pending
+            // HEADERS/DATA frame is still written right away.
+            return undefined;
+        }
+        const now = this.clock.monotonic();
+        if (now <= this.lastReadMs + this.idleMs) {
+            return undefined;
+        }
+        const opaqueData = this.nextPingId;
+        this.nextPingId += 1n;
+        // Arm the hung check — it is armed ONLY here, never on reads.
+        const hungTimer = this.clock.setTimeout(this.hungMs, () => {
+            this.onHungCheckExpired();
+        });
+        this.state = { kind: "awaitingAck", opaqueData, hungTimer };
+        return {
+            type: FrameType.PING,
+            flags: 0,
+            streamId: 0 as Http2StreamId,
+            ack: false,
+            opaqueData,
+        };
+    }
+
+    /**
+     * A PING ACK arrived from the peer. Only the ACK that echoes the in-flight
+     * preface ping's opaque data clears it (and disarms the hung check); any
+     * other ACK — the public `ping()`'s random data — is ignored.
+     */
+    public onPingAck(opaqueData: bigint): void {
+        const st = this.state;
+        if (st.kind === "awaitingAck" && st.opaqueData === opaqueData) {
+            this.clock.clearTimeout(st.hungTimer);
+            this.state = PREFACE_PING_IDLE;
+        }
+    }
+
+    /**
+     * The hung check expired. Every exit from `awaitingAck` clears the timer,
+     * so a live fire always belongs to the in-flight ping — the ACK would have
+     * cleared it — which is why there is no stale-guard branch here (it would
+     * be dead code no test could cover). Unconditionally leave the awaiting
+     * state, then decide by reads: nothing read for `hungMs` marks the
+     * connection dead (Chromium CheckPingStatus → ERR_HTTP2_PING_FAILED).
+     */
+    private onHungCheckExpired(): void {
+        this.state = PREFACE_PING_IDLE;
+        if (this.clock.monotonic() > this.lastReadMs + this.hungMs) {
+            this.fatal(new Http2PingTimeoutError(this.idleMs, this.hungMs));
+        }
+    }
+
+    /**
+     * Tear the controller down with its connection (`close()` / fatal path):
+     * no listener or timer may survive the connection, so the armed hung check
+     * is disarmed and the in-flight state cleared. After this, `pingBefore`
+     * never arms a new timer.
+     */
+    public shutdown(): void {
+        const st = this.state;
+        if (st.kind === "awaitingAck") {
+            this.clock.clearTimeout(st.hungTimer);
+            this.state = PREFACE_PING_IDLE;
+        }
+    }
+}
 
 /**
  * Concrete HTTP/2 connection. The public surface matches the fixed
@@ -128,6 +351,13 @@ export class Http2ConnectionImpl implements Http2Connection {
      * stream manager (see {@link connectHttp2}) for the same reason.
      */
     private readonly hpackEncoder: HpackEncoder;
+    /**
+     * Optional Chrome-style preface-PING check state. Always present (a
+     * disabled controller when the option is absent) so every hook site is
+     * branch-free; {@link connectHttp2} injects the validated one so the
+     * wrapped `sendFrame` and this instance share a single controller.
+     */
+    private readonly prefacePing: PrefacePingController;
 
     public constructor(
         id: Http2ConnectionId,
@@ -135,6 +365,7 @@ export class Http2ConnectionImpl implements Http2Connection {
         manager: StreamManager & EventProvider,
         sendFrame: (frame: Frame) => void,
         provider: CryptoProvider,
+        prefacePing?: PrefacePingController,
     ) {
         this.id = id;
         this.settings = options.initialSettings ?? {};
@@ -143,6 +374,14 @@ export class Http2ConnectionImpl implements Http2Connection {
         this.manager = manager;
         this.sendFrame = sendFrame;
         this.provider = provider;
+        // Direct constructions without the controller (white-box tests) get a
+        // disabled one on the same clock — zero behaviour change.
+        this.prefacePing = prefacePing ?? new PrefacePingController(undefined, this.clock);
+        // A hung preface ping must tear the connection down through the SAME
+        // fatal path as a transport error so in-flight streams reject with it.
+        this.prefacePing.bindFatal((err) => {
+            this.handleFatal(err);
+        });
         this.pseudoHeaderOrder = options.pseudoHeaderOrder;
         this.headerOrder = options.headerOrder;
         this.initialPriority = options.initialPriority;
@@ -248,6 +487,7 @@ export class Http2ConnectionImpl implements Http2Connection {
             // best-effort
         }
         // Reject anything still in flight, then drop the transport.
+        this.prefacePing.shutdown();
         this.manager.abortAll(new ConnectionClosedError());
         this.activeClientStreams.clear();
         this.drainSlotWaiters();
@@ -422,6 +662,10 @@ export class Http2ConnectionImpl implements Http2Connection {
         // SettingsAckTimeoutError after the full 5-second timeout window.
         this.settingsAckReject?.(err);
         this.settingsAckReject = null;
+        // The hung preface-ping check must not survive (or re-fire on) a dead
+        // connection — the shutdown also makes this path safe when the fatal
+        // error IS the ping timeout (already left the awaiting state).
+        this.prefacePing.shutdown();
         this.manager.abortAll(err);
         this.activeClientStreams.clear();
         this.drainSlotWaiters();
@@ -435,12 +679,19 @@ export class Http2ConnectionImpl implements Http2Connection {
      * ACK so frames are actually consumed from the transport.
      */
     public startReadLoop(): void {
+        // The read loop starting is the first read activity the preface-ping
+        // idle check anchors on (spec + Chrome: the idle clock counts reads).
+        this.prefacePing.noteReadActivity();
         // The manager emits connection-level signals we need to react to:
         //   - "goaway": stop accepting new work.
         //   - "streamClosed": free a concurrency slot.
         //   - "headerTableSize": clamp the request encoder's dynamic table.
+        //   - "pingAck": clear an in-flight preface ping (matching data only).
         // The manager's EventProvider surface types listeners as
         // `(...args: unknown[]) => void`; narrow the args from `unknown` here.
+        this.manager.on("pingAck", (opaqueData: bigint) => {
+            this.prefacePing.onPingAck(opaqueData);
+        });
         this.manager.on("goaway", (lastStreamId: Http2StreamId, errorCode: number, debugData: Bytes) => {
             this.receivedGoaway = { lastStreamId, errorCode, debugData };
             this.closing = true;
@@ -502,6 +753,11 @@ export class Http2ConnectionImpl implements Http2Connection {
             while (!this.closed) {
                 // oxlint-disable-next-line no-await-in-loop -- live socket read loop: frames must be processed in arrival order
                 const frame = await this.readOneFrame();
+                // Any frame READ counts as liveness for the preface-ping idle
+                // check — its type is irrelevant (Chrome CheckPingStatus);
+                // refreshed BEFORE dispatch so even a fatal dispatch error
+                // leaves the last-read time truthful.
+                this.prefacePing.noteReadActivity();
                 try {
                     this.manager.dispatch(frame);
                 } catch (err) {
@@ -595,17 +851,34 @@ function randomUint64(provider: CryptoProvider): bigint {
  */
 export async function connectHttp2(options: Http2Options): Promise<Http2Connection> {
     const clock = options.clock ?? systemClock;
+    // Validate + resolve the preface-ping config FIRST: an invalid option must
+    // fail the connect with a typed InvalidOptionError before a single byte
+    // reaches the transport.
+    const prefacePing = new PrefacePingController(options.prefacePing, clock);
     const id = `http2_${clock.now().toString(36)}` as Http2ConnectionId;
     const timeoutMs = options.settingsAckTimeoutMs ?? DEFAULT_SETTINGS_ACK_TIMEOUT_MS;
     const provider = options.crypto;
 
-    // Single frame-sending callback shared by the manager and the connection.
-    const sendFrame = (frame: Frame): void => {
+    // The one serialization + write path for every frame this connection emits.
+    const writeFrame = (frame: Frame): void => {
         const bytes = serializeFrame(frame);
         void options.transport.write(bytes).catch(() => {
             // Write failures surface on the transport's error/close path; the
             // read loop will tear down the connection.
         });
+    };
+
+    // Single frame-sending callback shared by the manager and the connection —
+    // THE point where stream frames leave the connection, which is why the
+    // preface ping lives here (Chrome MaybeSendPrefacePing) and not in stream
+    // code: the PING (when the check fires) is written immediately before the
+    // HEADERS/DATA frame it precedes, so the two are adjacent on the wire.
+    const sendFrame = (frame: Frame): void => {
+        const ping = prefacePing.pingBefore(frame);
+        if (ping !== undefined) {
+            writeFrame(ping);
+        }
+        writeFrame(frame);
     };
 
     // Connection-scoped HPACK codec pair (RFC 7541 §4: dynamic-table state is
@@ -617,7 +890,7 @@ export async function connectHttp2(options: Http2Options): Promise<Http2Connecti
         options.initialSettings?.[Http2Settings.HEADER_TABLE_SIZE] ?? DEFAULT_TABLE_SIZE_LIMIT,
     );
     const manager = createStreamManager(sendFrame, { hpackDecoder });
-    const conn = new Http2ConnectionImpl(id, options, manager, sendFrame, provider);
+    const conn = new Http2ConnectionImpl(id, options, manager, sendFrame, provider, prefacePing);
 
     // Write the client connection preface (RFC 7540 §3.5):
     //   PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n  +  SETTINGS frame.

@@ -62,7 +62,10 @@ await conn.close();
 | `FlowControlError` | class | Send exceeded window |
 | `FrameParseError` | class | Malformed frame |
 | `SettingsAckTimeoutError` | class | SETTINGS ACK timed out |
+| `Http2PingTimeoutError` | class | Preface PING drew no read within `hungMs` — connection presumed dead |
+| `InvalidOptionError` | class | An option value is invalid (raised at connect, before any byte is written) |
 | `HpackEncoderOptions` | interface | HPACK encoder config (table size, Huffman toggle) |
+| `PrefacePingOptions` | interface | `prefacePing` option config (`idleMs`, `hungMs`) |
 | `EncodeHeadersOptions` | interface | `encodeHeaders()` options (indexing, Huffman, table size) |
 | `PriorityFrameSpec` | interface | PRIORITY frame spec for preface sequencing |
 | `generateHttp2GreaseValue()` | function | RFC 8701 GREASE value generator (0x?a?a pattern) |
@@ -106,6 +109,54 @@ connection's whole lifetime (RFC 7541 §4), so header blocks stay decodable by
 the peer across pooled connection reuse. `hpackMaxTableSize` is announced via
 a dynamic table size update once per change and is clamped to the peer's
 `SETTINGS_HEADER_TABLE_SIZE`.
+
+## Preface PING (opt-in Chrome-style connection check)
+
+Chrome never lets a request go out on a connection it has heard nothing from
+for a while: before writing HEADERS — or a DATA frame with a non-empty
+payload — a session that has read no frame for 10 s first writes a PING and
+continues immediately without waiting for the ACK (Chromium
+net/spdy/spdy_session.cc, `MaybeSendPrefacePing`; 10 s idle =
+`kSpdyDefaultConnectionAtRiskOfLossSeconds`, 10 s hung =
+`kHungIntervalSeconds`). If nothing — neither the ACK nor any other frame —
+is read for 10 s after that PING, Chrome drains the session
+(`ERR_HTTP2_PING_FAILED`). This package never did, which is a visible wire
+difference from Chrome on the first request after an idle period.
+
+Enable the mirrored behaviour with the opt-in `prefacePing` option (0.2.16):
+
+```ts
+const conn = await connectHttp2({
+    transport,
+    crypto,
+    events,
+    // Absent/undefined → OFF (byte-for-byte the old behaviour). `{}` → ON
+    // with both defaults (10_000 ms).
+    prefacePing: {
+        idleMs: 10_000, // PING before HEADERS/DATA when nothing read this long
+        hungMs: 10_000, // connection presumed dead after this much silence
+    },
+});
+```
+
+When enabled and the idle threshold is exceeded, the PING is written at the
+single point where stream frames leave the connection, so it sits immediately
+before the HEADERS/DATA frame it precedes. Its opaque data is a
+per-connection counter starting at `1` and incremented for each such PING
+(`1n`, `2n`, `3n`, …); at most one is in flight — a pending request writes
+its HEADERS anyway instead of sending a second PING. Any inbound frame
+(SETTINGS, PING ACK, DATA, WINDOW_UPDATE, …) counts as read activity and
+disarms nothing by itself; writes never count. A PING ACK echoing the
+in-flight opaque data clears the in-flight state; if instead nothing is read
+for `hungMs` after the PING, the connection is torn down and every in-flight
+request rejects with `Http2PingTimeoutError` (carrying the configured
+`idleMs`/`hungMs`). The public `ping()` API (random opaque data, awaits the
+matching ACK) and the automatic answering of server-initiated PINGs are
+unaffected and never touch the counter.
+
+Both values must be non-negative finite numbers of milliseconds — anything
+else makes `connectHttp2()` reject with `InvalidOptionError` before a single
+byte reaches the transport.
 
 ## Dependency graph
 
