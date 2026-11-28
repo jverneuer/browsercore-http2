@@ -59,6 +59,8 @@ await conn.close();
 | `Http2Error` | class | Base typed error |
 | `GoawayReceivedError` | class | Peer sent GOAWAY |
 | `RstStreamError` | class | Peer reset a stream |
+| `ResponseHeadersHookError` | class | A request's `onResponseHeaders` observer threw |
+| `OnResponseHeaders` | type | Callback fired once when a request's response HEADERS decoded |
 | `FlowControlError` | class | Send exceeded window |
 | `FrameParseError` | class | Malformed frame |
 | `SettingsAckTimeoutError` | class | SETTINGS ACK timed out |
@@ -177,6 +179,64 @@ counter.
 Both values must be non-negative finite numbers of milliseconds — anything
 else makes `connectHttp2()` reject with `InvalidOptionError` before a single
 byte reaches the transport.
+
+## Response-headers observer (`onResponseHeaders`, 0.2.17)
+
+`conn.request()` settles only after the whole response is materialised, so a
+rejection cannot say whether response headers had already arrived. Chrome's
+transparent resend logic needs exactly that distinction (Chromium 140
+net/http/http_network_transaction.cc: `ShouldResendRequest()` =
+`stream_->IsConnectionReused() && !HasReceivedResponse()`). A request may
+carry an optional observer that fires the moment response HEADERS arrive:
+
+```ts
+const res = await conn.request({
+    method: "GET",
+    scheme: "https",
+    authority: "example.com",
+    path: "/index.html",
+    headers: new Map(),
+    body: undefined,
+    onResponseHeaders: () => {
+        // response HEADERS decoded — from here on, do not resend
+    },
+});
+```
+
+Contract:
+
+- Fired exactly once per request, synchronously, as soon as the stream has
+  decoded its response HEADERS. An informational 1xx HEADERS already counts
+  (Chromium's `HasReceivedResponse()` counts informational responses as
+  received), so the hook fires on the 1xx and never again for the final
+  HEADERS.
+- Never fired when the stream ends or fails before any response HEADERS
+  (RST_STREAM, connection death, malformed response block), never for the
+  client's own request HEADERS, and never for server-pushed streams.
+- Absent/undefined → zero behaviour change: no extra frames on the wire.
+- A throwing observer cannot break the connection: the throw is caught at the
+  notify site — never in the frame-dispatch path, where an error is fatal for
+  the whole connection (RFC 7540 §5.4.1) — that one request rejects with
+  `ResponseHeadersHookError` (kind `"ResponseHeadersHookError"`, `cause` = the
+  thrown value, plus the `streamId`), and the stream stays open and keeps
+  consuming the rest of its response so flow control stays in sync. The next
+  request on the same connection succeeds.
+
+### How `request()` rejects when the connection dies before response headers
+
+Every statement below is verified against the code, not from memory. The
+connection's fatal path forwards the underlying error AS-IS — it never wraps
+or replaces it:
+
+| Trigger | Rejection | How to match |
+| --- | --- | --- |
+| Peer `RST_STREAM` on the stream (stream-local; the connection survives) | `RstStreamError` — `kind: "RstStreamError"`, carries `streamId` and the frame's `errorCode` | `instanceof` / `kind` |
+| Peer `GOAWAY` covering the stream — and any `request()` started after a GOAWAY | `GoawayReceivedError` — `kind: "GoawayReceivedError"`, carries the frame's `lastStreamId`, `errorCode`, `debugData` | `instanceof` / `kind` |
+| Opt-in `prefacePing` hung check drains the connection | `Http2PingTimeoutError` — `kind: "PingTimeout"`, carries `idleMs`/`hungMs` | `instanceof` / `kind` |
+| Transport failure (socket error, reset, close) through the fatal path | **The underlying transport error, un-wrapped** — a plain `Error`, NOT an `Http2Error`, carrying NO `kind`. Match by `instanceof Error` plus message/identity | not an `Http2Error` |
+| Malformed inbound frame (fatal dispatch error) | `FrameParseError` — `kind: "FrameParseError"` | `instanceof` / `kind` |
+| Undecodable HPACK block (fatal dispatch error) | `HpackError` — `kind: "HpackError"`; defined in this package but NOT an `Http2Error` subclass | `instanceof` / `kind` |
+| `request()` on a closing/closed connection | `ConnectionClosedError` — or `GoawayReceivedError` when a GOAWAY had been received | `instanceof` / `kind` |
 
 ## Dependency graph
 

@@ -19,7 +19,8 @@ export type Http2ErrorKind =
     | "InvalidOptionError"
     | "ConnectionClosedError"
     | "StreamClosedError"
-    | "MalformedHeadersError";
+    | "MalformedHeadersError"
+    | "ResponseHeadersHookError";
 
 /** Base class for all HTTP/2 errors. */
 export class Http2Error extends Error {
@@ -222,5 +223,27 @@ export class MalformedHeadersError extends Http2Error {
         this.name = "MalformedHeadersError";
         this.streamId = streamId;
         this.field = field;
+    }
+}
+
+/**
+ * A request's `onResponseHeaders` observer threw when the stream decoded its
+ * response HEADERS. This is a REQUEST-local failure by construction: the
+ * stream manager catches the throw at the notify site (never in the frame
+ * dispatch path — a dispatch error is fatal for the whole connection per
+ * RFC 7540 §5.4.1), rejects only this request with it, and leaves the stream
+ * open so it keeps consuming the rest of its response. The original thrown
+ * value is preserved as `cause`; the connection itself is unaffected.
+ */
+export class ResponseHeadersHookError extends Http2Error {
+    public override readonly kind = "ResponseHeadersHookError" as const;
+    public readonly streamId: Http2StreamId;
+    public override readonly cause: Error | undefined;
+
+    constructor(streamId: Http2StreamId, options?: { cause?: Error }) {
+        super(`onResponseHeaders hook threw on stream ${streamId}`, options);
+        this.name = "ResponseHeadersHookError";
+        this.streamId = streamId;
+        this.cause = options?.cause;
     }
 }

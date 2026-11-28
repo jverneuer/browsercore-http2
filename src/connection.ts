@@ -487,7 +487,10 @@ export class Http2ConnectionImpl implements Http2Connection {
                 return;
             }
 
-            this.manager.expectResponse(stream.id, resolve, reject);
+            // Registered BEFORE the request HEADERS are sent, so no response
+            // frame can race the registration (nothing can arrive before we
+            // have asked for it).
+            this.manager.expectResponse(stream.id, resolve, reject, req.onResponseHeaders);
             this.sendHeaders(stream.id, req, endStreamNoBody);
 
             if (endStreamNoBody) {
