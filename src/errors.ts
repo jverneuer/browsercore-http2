@@ -15,6 +15,8 @@ export type Http2ErrorKind =
     | "FlowControlError"
     | "FrameParseError"
     | "SettingsAckTimeoutError"
+    | "PingTimeout"
+    | "InvalidOptionError"
     | "ConnectionClosedError"
     | "StreamClosedError"
     | "MalformedHeadersError";
@@ -120,6 +122,51 @@ export class SettingsAckTimeoutError extends Http2Error {
         this.name = "SettingsAckTimeoutError";
         this.timeoutMs = timeoutMs;
         this.cause = options?.cause;
+    }
+}
+
+/**
+ * A Chrome-style preface PING (the opt-in `prefacePing` option) was written
+ * and nothing — neither its ACK nor any other frame — was read for `hungMs`
+ * afterwards, so the connection is presumed dead (Chromium's
+ * ERR_HTTP2_PING_FAILED drain path, net/spdy/spdy_session.cc CheckPingStatus).
+ * Raised through the connection's fatal teardown: every in-flight stream
+ * rejects with this error.
+ */
+export class Http2PingTimeoutError extends Http2Error {
+    public override readonly kind = "PingTimeout" as const;
+    /** The configured idle threshold that triggered the PING. */
+    public readonly idleMs: number;
+    /** The configured hung threshold that declared the connection dead. */
+    public readonly hungMs: number;
+    public override readonly cause: Error | undefined;
+
+    constructor(idleMs: number, hungMs: number, options?: { cause?: Error }) {
+        super(`preface PING not acknowledged: nothing read for ${hungMs}ms after it (idleMs=${idleMs})`, options);
+        this.name = "Http2PingTimeoutError";
+        this.idleMs = idleMs;
+        this.hungMs = hungMs;
+        this.cause = options?.cause;
+    }
+}
+
+/**
+ * An option value passed to `connectHttp2` is invalid (e.g. a negative or
+ * non-finite `prefacePing.idleMs`). Raised at connect — before a single byte
+ * reaches the transport — so a misconfigured connection never touches the wire.
+ */
+export class InvalidOptionError extends Http2Error {
+    public override readonly kind = "InvalidOptionError" as const;
+    /** The dotted option path (e.g. `prefacePing.idleMs`). */
+    public readonly option: string;
+    /** The rejected value exactly as passed. */
+    public readonly value: unknown;
+
+    constructor(option: string, value: unknown, requirement: string) {
+        super(`option "${option}" must be ${requirement}; got ${String(value)}`);
+        this.name = "InvalidOptionError";
+        this.option = option;
+        this.value = value;
     }
 }
 
