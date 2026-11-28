@@ -444,8 +444,11 @@ describe("preface PING (opt-in Chrome-style connection check)", () => {
         await settleUntil(() => seen.length >= 2);
         expect(seen[0]).toMatchObject({ type: FrameType.PING, ack: false, opaqueData: 1n });
         expect(seen[1]?.type).toBe(FrameType.HEADERS);
-        // No ACK, no response — the peer is a black hole.
-        clock.advance(200); // hung check expires
+        // No ACK, no response — the peer is a black hole. The last read (the
+        // handshake) predates the ping, so the silence clause drains at the
+        // first evaluation (ping send + hungMs); asserting after hungMs + 1
+        // pins the teardown for good.
+        clock.advance(201); // hung check expires
         const err: unknown = await req.then(
             () => undefined,
             (e: unknown) => e,
@@ -468,16 +471,27 @@ describe("preface PING (opt-in Chrome-style connection check)", () => {
         void reader;
     });
 
-    it("8. any inbound frame after the PING (SETTINGS, server PING) prevents the hung teardown", async () => {
+    it("8. a non-ACK inbound frame after the PING postpones the hung drain but never cancels it", async () => {
+        // Chromium's CheckPingStatus re-arms while the ping is unacknowledged:
+        // an inbound frame refreshes last-read (postponing the drain to
+        // last-read + hungMs) but the check stays pending and drains the
+        // connection once nothing has been read since its previous evaluation.
         const clock = createManualClock();
-        const { peer, conn, client } = await startConnection({ clock, prefacePing: {} });
-        clock.advance(10_001);
+        const { peer, conn, client } = await startConnection({
+            clock,
+            prefacePing: { idleMs: 100, hungMs: 10_000 },
+        });
+        clock.advance(101);
         const req = conn.request(GET("/alive-peer"));
         expect(await peer.read()).toMatchObject({ type: FrameType.PING, opaqueData: 1n });
         const headers = await peer.read();
         expect(headers.type).toBe(FrameType.HEADERS);
-        // Inbound traffic AFTER the ping — a server SETTINGS and a server
-        // PING. Both count as read activity; both keep their today answers.
+        await respond(peer.write, headers.streamId);
+        expect((await req).statusCode).toBe(200);
+        await tick(); // response reads anchor lastRead at 101; ping 1n still un-ACKed
+        // Inbound traffic 5s later — a server SETTINGS and a server PING. Both
+        // count as read activity; both keep their today answers.
+        clock.advance(5_000); // monotonic 5_101
         await peer.write({
             type: FrameType.SETTINGS,
             flags: 0,
@@ -492,7 +506,7 @@ describe("preface PING (opt-in Chrome-style connection check)", () => {
             ack: false,
             opaqueData: 0x1234n,
         });
-        // The client still answers both exactly as before the feature.
+        await tick(); // the client reads both (lastRead := 5_101) and answers
         const settingsAck = await readFrameWhere(
             peer,
             (frame) => frame.type === FrameType.SETTINGS && (frame.flags & 0x1) !== 0,
@@ -501,22 +515,22 @@ describe("preface PING (opt-in Chrome-style connection check)", () => {
         expect(settingsAck).toMatchObject({ streamId: 0 });
         expect(await readFrameWhere(peer, (frame) => frame.type === FrameType.PING && frame.ack, "the PING ACK"))
             .toMatchObject({ ack: true, opaqueData: 0x1234n });
-        await respond(peer.write, headers.streamId);
-        expect((await req).statusCode).toBe(200);
-        // The whole hung window passes — no teardown (the reads refreshed the
-        // last-read anchor, so the expired check clears its state instead).
-        clock.advance(20_000);
-        const req2 = conn.request(GET("/still-here"));
-        expect(await readFrameWhere(peer, isClientPing, "the second preface PING")).toMatchObject({
-            opaqueData: 2n,
-        });
+        // A second request stays in flight, unanswered, so the eventual drain
+        // surfaces as its rejection reason.
+        const req2 = conn.request(GET("/doomed-later"));
         const headers2 = await peer.read();
-        expect(headers2.type).toBe(FrameType.HEADERS);
-        await peer.write({ type: FrameType.PING, flags: 0x1, streamId: STREAM0, ack: true, opaqueData: 2n });
-        await respond(peer.write, headers2.streamId);
-        expect((await req2).statusCode).toBe(200);
-        await conn.close();
-        void client;
+        expect(headers2.type).toBe(FrameType.HEADERS); // idle check: 5_101 == lastRead → no ping
+        // First evaluation at ping-send + hungMs = 10_101: read silence is only
+        // 5_000 and the SETTINGS read postdates the previous check → re-arm.
+        clock.advance(5_000);
+        expect(clock.pendingTimers()).toBe(1); // still pending — postponed, not cancelled
+        // Second evaluation at last-read + hungMs = 15_101: nothing has been
+        // read since the first evaluation → drain.
+        clock.advance(5_000);
+        await expect(req2).rejects.toBeInstanceOf(Http2PingTimeoutError);
+        // The dead connection refuses new work with the closed-connection error.
+        await expect(conn.request(GET("/after-death"))).rejects.toBeInstanceOf(ConnectionClosedError);
+        await client.close();
     });
 
     it("9. close() with a hung check pending: nothing fires afterwards, no error after close", async () => {
@@ -749,12 +763,14 @@ describe("preface PING (opt-in Chrome-style connection check)", () => {
 });
 
 // ---------------------------------------------------------------------------
-// boundary pins — both comparisons in the controller are STRICT (`>`), and
-// these tests fail if either is mutated to its non-strict form:
+// boundary pins — the controller's comparisons are STRICT, and these tests
+// fail if either is mutated to its non-strict form:
 //   - idle: `now <= lastRead + idleMs` → no PING. At exactly idleMs the check
 //     is equal → no PING; one ms later it fires.
-//   - hung: `now > lastRead + hungMs` → teardown. At exactly hungMs of
-//     read-silence the check is equal → the connection SURVIVES.
+//   - hung: exactly hungMs of read-silence (with a read at the ping instant)
+//     RE-ARMS the evaluation instead of draining; one tick later, with
+//     nothing read since, the connection is torn down (Chromium's
+//     CheckPingStatus re-post + last_read_time_ < last_check_time clause).
 // ---------------------------------------------------------------------------
 
 describe("preface-ping boundaries (strict inequalities)", () => {
@@ -792,13 +808,15 @@ describe("preface-ping boundaries (strict inequalities)", () => {
         void client;
     });
 
-    it("hung exactly hungMs (read anchor at the ping instant): no teardown — and the check is one-shot", async () => {
-        // Construction that lands the hung fire EXACTLY on the boundary: the
-        // request is sent one ms after the handshake read (idleMs 0), so the
-        // PING is armed at monotonic 1, and the response is read at the SAME
-        // instant (no clock advance) — lastRead == arming instant == 1. The
-        // hung timer then fires at 1 + hungMs == lastRead + hungMs: equality.
-        // The strict comparison must NOT tear down there.
+    it("hung exactly hungMs (read anchor at the ping instant): re-armed, not yet drained; one tick later it drains", async () => {
+        // Construction that lands the hung evaluation EXACTLY on the boundary:
+        // the request is sent one ms after the handshake read (idleMs 0), so
+        // the PING is armed at monotonic 1, and the response is read at the
+        // SAME instant (no clock advance) — lastRead == arming instant == 1.
+        // The evaluation then fires at 1 + hungMs == lastRead + hungMs:
+        // equality on the silence clause and a read at the previous check, so
+        // Chromium re-arms instead of draining. One tick later, with nothing
+        // read since, the connection IS torn down.
         const clock = createManualClock();
         const { peer, conn, client } = await startConnection({
             clock,
@@ -814,26 +832,20 @@ describe("preface-ping boundaries (strict inequalities)", () => {
         await respond(peer.write, headers.streamId);
         expect((await req).statusCode).toBe(200);
         expect(clock.pendingTimers()).toBe(1); // hung check armed at 1 + 5000
-        clock.advance(5_000); // fires EXACTLY at lastRead + hungMs — equality
-        // Equality is not "past" the strict bound: the connection survives and
-        // the one-shot check consumed itself (the binding rule "armed only by
-        // sending a ping" means there is no re-evaluation, so hungMs + 1 here
-        // would NOT tear the connection down either — pinned below).
-        expect(clock.pendingTimers()).toBe(0);
-        clock.advance(1); // hungMs + 1 after the anchor — no pending check to fire
-        // The connection is still alive: a new request writes the NEXT preface
-        // PING (2n — the expired check cleared the in-flight state) and gets a
-        // normal response. A torn-down connection would reject instead.
-        const req2 = conn.request(GET("/survived"));
-        expect(await readFrameWhere(peer, isClientPing, "the post-boundary PING")).toMatchObject({
-            opaqueData: 2n,
-        });
-        const headers2 = await peer.read();
+        clock.advance(5_000); // evaluation EXACTLY at lastRead + hungMs — equality
+        // Equality is not "past" the strict silence bound and the read is not
+        // older than the previous check, so the check RE-ARMS (Chromium's
+        // zero-delay repost → one discrete tick here). It did NOT consume
+        // itself and the connection is not yet torn down.
+        expect(clock.pendingTimers()).toBe(1);
+        // A second request rides along without a second PING (1n still in
+        // flight) and stays unanswered — the drain must reject IT.
+        const req2 = conn.request(GET("/doomed"));
+        // The response's WINDOW_UPDATEs trail in the wire; skip to the HEADERS.
+        const headers2 = await readFrameWhere(peer, (frame) => frame.type === FrameType.HEADERS, "reqB HEADERS");
         expect(headers2.type).toBe(FrameType.HEADERS);
-        await peer.write({ type: FrameType.PING, flags: 0x1, streamId: STREAM0, ack: true, opaqueData: 2n });
-        await respond(peer.write, headers2.streamId);
-        expect((await req2).statusCode).toBe(200);
-        await conn.close();
-        void client;
+        clock.advance(1); // the re-armed evaluation: nothing read since → drain
+        await expect(req2).rejects.toBeInstanceOf(Http2PingTimeoutError);
+        await client.close();
     });
 });

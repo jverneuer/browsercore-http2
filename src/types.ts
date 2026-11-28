@@ -524,8 +524,11 @@ export interface Http2Options {
      * nothing is read for `hungMs` after the PING, the connection is torn
      * down through the fatal path and every in-flight request rejects with
      * `Http2PingTimeoutError` (Chromium's ERR_HTTP2_PING_FAILED). At most one
-     * such PING is in flight; its matching ACK disarms the hung check; the
-     * public `ping()` API and server-initiated PING answers are unaffected.
+     * such PING is in flight; its matching ACK disarms the hung check; while
+     * unacknowledged the check re-arms after each evaluation exactly like
+     * Chromium's `SpdySession::CheckPingStatus` — inbound frames postpone the
+     * drain, they never cancel it; the public `ping()` API and
+     * server-initiated PING answers are unaffected.
      *
      * Absent/undefined → OFF (zero change for existing callers); `{}` → ON
      * with both defaults (10 000 ms — Chromium's

@@ -157,14 +157,18 @@ before the HEADERS/DATA frame it precedes. Its opaque data is a
 per-connection counter starting at `1` and incremented for each such PING
 (`1n`, `2n`, `3n`, …); at most one is in flight — a pending request writes
 its HEADERS anyway instead of sending a second PING. Any inbound frame
-(SETTINGS, PING ACK, DATA, WINDOW_UPDATE, …) counts as read activity and
-disarms nothing by itself; writes never count. A PING ACK echoing the
-in-flight opaque data clears the in-flight state; if instead nothing is read
-for `hungMs` after the PING, the connection is torn down and every in-flight
-request rejects with `Http2PingTimeoutError` (carrying the configured
-`idleMs`/`hungMs`). The public `ping()` API (random opaque data, awaits the
-matching ACK) and the automatic answering of server-initiated PINGs are
-unaffected and never touch the counter.
+(SETTINGS, PING ACK, DATA, WINDOW_UPDATE, …) counts as read activity; writes
+never count. While the PING is unacknowledged, the hung check re-evaluates
+exactly like Chromium's `SpdySession::CheckPingStatus`
+(net/spdy/spdy_session.cc): it tears the connection down — every in-flight
+request rejecting with `Http2PingTimeoutError` (carrying the configured
+`idleMs`/`hungMs`) — precisely when the read silence has passed `hungMs` or
+nothing has been read since the previous evaluation, and re-arms in between,
+so inbound frames postpone the drain but never cancel it; only a PING ACK
+echoing the in-flight opaque data cancels the check. The public `ping()`
+API (random opaque data, awaits the matching ACK) and the automatic
+answering of server-initiated PINGs are unaffected and never touch the
+counter.
 
 Both values must be non-negative finite numbers of milliseconds — anything
 else makes `connectHttp2()` reject with `InvalidOptionError` before a single

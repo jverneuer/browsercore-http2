@@ -91,15 +91,22 @@ type Bytes = Uint8Array;
  * State of the optional Chrome-style preface-PING check.
  *
  * ONE discriminated union instead of two nullable fields ("in-flight ping" +
- * "pending hung timer") because Chrome keeps at most one such ping in flight
+ * "pending hung check") because Chrome keeps at most one such ping in flight
  * and arms its hung check exactly when that ping is written: the awaiting
- * state models the ping AND its timer together, so the paired lifecycle
- * (armed only by sending, cleared together on ACK/close/expiry) is
- * unrepresentable to desync.
+ * state models the ping AND its pending evaluation together, so the paired
+ * lifecycle (armed only by sending; cleared together on ACK/close; RE-ARMED —
+ * never cleared — by an evaluation that still finds read activity, exactly
+ * like Chromium's CheckPingStatus) is unrepresentable to desync.
  */
 type PrefacePingState =
     | { readonly kind: "idle" }
-    | { readonly kind: "awaitingAck"; readonly opaqueData: bigint; readonly hungTimer: TimerHandle };
+    | {
+        readonly kind: "awaitingAck";
+        readonly opaqueData: bigint;
+        readonly hungTimer: TimerHandle;
+        /** Monotonic ms of the previous hung-check evaluation (Chromium's `last_check_time`). */
+        readonly lastCheckTimeMs: number;
+    };
 
 /** Shared idle-state value — the check holds no timer and awaits no ACK. */
 const PREFACE_PING_IDLE: PrefacePingState = { kind: "idle" };
@@ -146,12 +153,17 @@ function validatePrefacePingMs(option: string, value: number): number {
  * PING (stream 0, flags 0, opaque data = per-connection counter starting at 1,
  * incremented per non-ACK preface PING) and continues immediately — the ACK is
  * never waited for. Any inbound frame refreshes the last-read time (writes
- * never do). If nothing is read for `hungMs` after the PING, the connection is
- * torn down through the fatal path with {@link Http2PingTimeoutError}; a
- * matching PING ACK disarms the hung check. At most one such PING is in
- * flight. The public `ping()` API and server-initiated PING answers are
- * untouched: they neither read nor write this state (an ACK for the public
- * ping's random opaque data cannot match the counter).
+ * never do). While the PING is unacknowledged, the hung check re-arms after
+ * every evaluation exactly like Chromium's `SpdySession::CheckPingStatus`
+ * (net/spdy/spdy_session.cc): inbound frames POSTPONE the drain, they never
+ * cancel it, and the connection is torn down through the fatal path with
+ * {@link Http2PingTimeoutError} once the read silence has passed `hungMs`
+ * (`now > last_read_time_ + hung_interval_`) or nothing has been read since
+ * the previous evaluation (`last_read_time_ < last_check_time`). A matching
+ * PING ACK disarms the check. At most one such PING is in flight. The public
+ * `ping()` API and server-initiated PING answers are untouched: they neither
+ * read nor write this state (an ACK for the public ping's random opaque data
+ * cannot match the counter).
  *
  * Exactness vs Chromium 140.0.7339.100 (net/spdy/spdy_session.cc), two
  * deliberate deviations so the mirror is honestly scoped:
@@ -250,11 +262,13 @@ class PrefacePingController {
         }
         const opaqueData = this.nextPingId;
         this.nextPingId += 1n;
-        // Arm the hung check — it is armed ONLY here, never on reads.
+        // Arm the hung check — it is armed ONLY here, never on reads. The
+        // initial evaluation carries `now` as last_check_time (Chromium's
+        // PlanToCheckPingStatus passes the plan time).
         const hungTimer = this.clock.setTimeout(this.hungMs, () => {
-            this.onHungCheckExpired();
+            this.onHungCheckExpired(now, opaqueData);
         });
-        this.state = { kind: "awaitingAck", opaqueData, hungTimer };
+        this.state = { kind: "awaitingAck", opaqueData, hungTimer, lastCheckTimeMs: now };
         return {
             type: FrameType.PING,
             flags: 0,
@@ -267,7 +281,10 @@ class PrefacePingController {
     /**
      * A PING ACK arrived from the peer. Only the ACK that echoes the in-flight
      * preface ping's opaque data clears it (and disarms the hung check); any
-     * other ACK — the public `ping()`'s random data — is ignored.
+     * other ACK — the public `ping()`'s random data — is ignored. Chromium
+     * instead leaves its already-scheduled evaluation to observe
+     * `!ping_in_flight_` and clear the flag on fire — same observable
+     * behaviour, without the stray timer.
      */
     public onPingAck(opaqueData: bigint): void {
         const st = this.state;
@@ -278,18 +295,34 @@ class PrefacePingController {
     }
 
     /**
-     * The hung check expired. Every exit from `awaitingAck` clears the timer,
-     * so a live fire always belongs to the in-flight ping — the ACK would have
-     * cleared it — which is why there is no stale-guard branch here (it would
-     * be dead code no test could cover). Unconditionally leave the awaiting
-     * state, then decide by reads: nothing read for `hungMs` marks the
-     * connection dead (Chromium CheckPingStatus → ERR_HTTP2_PING_FAILED).
+     * One evaluation of Chromium's `SpdySession::CheckPingStatus`
+     * (net/spdy/spdy_session.cc): while the preface ping is unacknowledged the
+     * check RE-ARMS itself — an inbound frame only refreshes the last-read
+     * anchor and postpones the drain, it never cancels the check. Drain
+     * (ERR_HTTP2_PING_FAILED path) when the read silence has passed `hungMs`
+     * (`now > last_read_time_ + hung_interval_`) OR nothing has been read
+     * since the previous evaluation (`last_read_time_ < last_check_time`);
+     * otherwise re-run after `last_read_time_ + hung_interval_ - now` with
+     * `now` as the next last_check_time. The delay floors at 1ms for an
+     * exactly-on-the-boundary fire (Chromium's delay-0 task drains on the next
+     * scheduler tick via the second clause — one discrete clock tick here, so
+     * no zero-delay timer can spin).
      */
-    private onHungCheckExpired(): void {
-        this.state = PREFACE_PING_IDLE;
-        if (this.clock.monotonic() > this.lastReadMs + this.hungMs) {
+    private onHungCheckExpired(lastCheckTimeMs: number, opaqueData: bigint): void {
+        // Invariant: the check is armed only while this ping awaits its ACK,
+        // and every exit from the awaiting state clears the timer — a live
+        // fire always corresponds to this in-flight ping (no stale-guard
+        // branch: it would be dead code no test could cover).
+        const now = this.clock.monotonic();
+        if (now > this.lastReadMs + this.hungMs || this.lastReadMs < lastCheckTimeMs) {
+            this.state = PREFACE_PING_IDLE;
             this.fatal(new Http2PingTimeoutError(this.idleMs, this.hungMs));
+            return;
         }
+        const hungTimer = this.clock.setTimeout(Math.max(this.lastReadMs + this.hungMs - now, 1), () => {
+            this.onHungCheckExpired(now, opaqueData);
+        });
+        this.state = { kind: "awaitingAck", opaqueData, hungTimer, lastCheckTimeMs: now };
     }
 
     /**
