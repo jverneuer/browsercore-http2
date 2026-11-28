@@ -152,33 +152,30 @@ net/spdy/spdy_session.cc, `MaybeSendPrefacePing`; 10 s idle =
 `kDefaultConnectionAtRiskOfLossSeconds`, 10 s hung =
 `kHungIntervalSeconds`). If nothing — neither the ACK nor any other frame —
 is read for 10 s after that PING, Chrome drains the session
-(`ERR_HTTP2_PING_FAILED`). This package never did, which is a visible wire
-difference from Chrome on the first request after an idle period.
+(`ERR_HTTP2_PING_FAILED`). This package mirrors that behaviour behind the
+opt-in `prefacePing` option; without the option no such PING is written.
 
-Two deliberate tightenings keep the mirror exact. First, this implements
-only the two request-path trigger points of `MaybeSendPrefacePing` (HEADERS
-and non-empty DATA). Chromium reaches a third call site from the
-broken-connection heartbeat: `CheckConnectionStatus` (spdy_session.cc ≈
-line 3359) calls it and reschedules itself every `heartbeat_interval_`,
-but runs only on network-activity wakeups — `MaybeCheckConnectionStatus`
-(≈ line 2379) calls it when `NetworkChangeNotifier::IsDefaultNetworkActive()`
-and otherwise defers to the next wakeup via `OnDefaultNetworkActive` — for
-sessions where the application enabled broken-connection detection
-(`enable_ping_based_connection_checking_`). That heartbeat is not
-implemented here. Second, where Chromium's `OnPing` treats ANY PING ACK
-arriving while a ping is in flight as the answer to it, this implementation
-matches the ACK's opaque data against the in-flight ping's id — stricter,
-and deliberate, so a stray ACK (the echo of `ping()`'s random data, or a
-server-ping echo) can never clear the hung check.
+Scope, against the same Chromium source: the two request-path trigger
+points of `MaybeSendPrefacePing` (HEADERS and non-empty DATA) are
+implemented. Chromium's third call site — the broken-connection heartbeat
+`CheckConnectionStatus` (spdy_session.cc ≈ line 3359), rescheduled every
+`heartbeat_interval_` but run only on network-activity wakeups via
+`MaybeCheckConnectionStatus` (≈ line 2379) for sessions with
+`enable_ping_based_connection_checking_` — is not implemented here. And
+where Chromium's `OnPing` treats ANY PING ACK arriving while a ping is in
+flight as the answer to it, this implementation matches the ACK's opaque
+data against the in-flight ping's id, so a stray ACK (the echo of
+`ping()`'s random data, or a server-ping echo) can never clear the hung
+check.
 
-Enable the mirrored behaviour with the opt-in `prefacePing` option (0.2.16):
+Enable the mirrored behaviour with the opt-in `prefacePing` option:
 
 ```ts
 const conn = await connectHttp2({
     transport,
     crypto,
     events,
-    // Absent/undefined → OFF (byte-for-byte the old behaviour). `{}` → ON
+    // Absent/undefined → OFF. `{}` → ON
     // with both defaults (10_000 ms).
     prefacePing: {
         idleMs: 10_000, // PING before HEADERS/DATA when nothing read this long
@@ -210,7 +207,7 @@ Both values must be non-negative finite numbers of milliseconds — anything
 else makes `connectHttp2()` reject with `InvalidOptionError` before a single
 byte reaches the transport.
 
-## Response-headers observer (`onResponseHeaders`, 0.2.17)
+## Response-headers observer (`onResponseHeaders`)
 
 `conn.request()` settles only after the whole response is materialised, so a
 rejection cannot say whether response headers had already arrived. Chrome's
@@ -243,7 +240,8 @@ Contract:
 - Never fired when the stream ends or fails before any response HEADERS
   (RST_STREAM, connection death, malformed response block), never for the
   client's own request HEADERS, and never for server-pushed streams.
-- Absent/undefined → zero behaviour change: no extra frames on the wire.
+- Absent/undefined → the observer is inert: no extra frames on the wire, no
+  extra state transitions.
 - A throwing observer cannot break the connection: the throw is caught at the
   notify site — never in the frame-dispatch path, where an error is fatal for
   the whole connection (RFC 7540 §5.4.1) — that one request rejects with
@@ -255,7 +253,7 @@ Contract:
 
 ### How `request()` rejects when the connection dies before response headers
 
-Every statement below is verified against the code, not from memory. The
+The
 fatal path keeps typed errors of this package — every `Http2Error` subclass
 plus `HpackError` — AS-IS, and keeps transport failures un-wrapped. The one
 normalisation: a wire-decode/dispatch error that is NOT already typed (for
@@ -279,22 +277,21 @@ validation) is re-raised as `FrameParseError` with the original error as
 ```
 @browsercore/http2
   ├─ @browsercore/transport
-  │     └─ node:net / node:dns / node:crypto
-  └─ @browsercore/contracts
+  ├─ @browsercore/contracts
+  └─ zod (wire-schema validation, src/schemas.ts)
 ```
 
 `@browsercore/contracts` supplies the `EventProvider` interface the package
 implements (injected, never imported from a concrete `node:events` backend)
 and the canonical `Clock` injected via `Http2Options.clock` (see below).
-No other `@browsercore/*` packages are imported.
+No other `@browsercore/*` packages are imported; the package imports no
+`node:*` builtins.
 
-## Canonical Clock (0.2.14)
+## Canonical Clock
 
-Since 0.2.14 `Http2Options.clock` is typed as the canonical `Clock` from
+`Http2Options.clock` is typed as the canonical `Clock` from
 `@browsercore/contracts`, the single time interface every protocol package
-injects (the replaceability audit's five package-local Clock shapes are being
-collapsed onto it). The local `{ now, setTimeout(cb, ms), clearTimeout }`
-subset http2 used to declare is gone; the canonical surface is:
+injects. The canonical surface:
 
 - `now()`, wall-clock epoch ms (timestamps, ids)
 - `monotonic()`, monotonic ms (elapsed/deadline math; never compare against `now()`)
@@ -306,10 +303,8 @@ subset http2 used to declare is gone; the canonical surface is:
 http2 uses `now()` (connection ids) and `setTimeout`/`clearTimeout` (the
 SETTINGS-ACK quiet timeout). The default `systemClock` delegates to the
 platform globals (`Date.now()`, `performance.now()`, global timers) and
-implements the full shape, so callers that previously passed a
-callback-first `{ now, setTimeout, clearTimeout }` object must flip their
-`setTimeout` to ms-first and return an opaque handle (import `Clock` /
-`TimerHandle` from `@browsercore/contracts`, re-exported by this package).
+implements the full shape. `Clock` / `TimerHandle` are re-exported from this
+package's barrel for implementers.
 
 ## Position in BrowserCore
 
