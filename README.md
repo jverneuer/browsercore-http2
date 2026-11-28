@@ -125,15 +125,19 @@ difference from Chrome on the first request after an idle period.
 
 Two deliberate tightenings keep the mirror exact. First, this implements
 only the two request-path trigger points of `MaybeSendPrefacePing` (HEADERS
-and non-empty DATA): Chromium additionally calls it from the
-`CheckConnectionStatus` heartbeat (spdy_session.cc ≈ line 3359) that
-periodically pings for broken-connection detection on bidirectional-stream /
-WebSocket-style sessions — no such heartbeat is implemented here. Second,
-where Chromium's `OnPing` treats ANY PING ACK arriving while a ping is in
-flight as the answer to it, this implementation matches the ACK's opaque
-data against the in-flight ping's id — stricter, and deliberate, so a stray
-ACK (the echo of `ping()`'s random data, or a server-ping echo) can never
-clear the hung check.
+and non-empty DATA). Chromium reaches a third call site from the
+broken-connection heartbeat: `CheckConnectionStatus` (spdy_session.cc ≈
+line 3359) calls it and reschedules itself every `heartbeat_interval_`,
+but runs only on network-activity wakeups — `MaybeCheckConnectionStatus`
+(≈ line 2379) calls it when `NetworkChangeNotifier::IsDefaultNetworkActive()`
+and otherwise defers to the next wakeup via `OnDefaultNetworkActive` — for
+sessions where the application enabled broken-connection detection
+(`enable_ping_based_connection_checking_`). That heartbeat is not
+implemented here. Second, where Chromium's `OnPing` treats ANY PING ACK
+arriving while a ping is in flight as the answer to it, this implementation
+matches the ACK's opaque data against the in-flight ping's id — stricter,
+and deliberate, so a stray ACK (the echo of `ping()`'s random data, or a
+server-ping echo) can never clear the hung check.
 
 Enable the mirrored behaviour with the opt-in `prefacePing` option (0.2.16):
 

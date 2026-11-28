@@ -574,6 +574,70 @@ describe("preface PING (opt-in Chrome-style connection check)", () => {
         void reader;
     });
 
+    it("9b. close() with a RE-ARMED hung check pending: the re-armed timer is cleared, nothing fires afterwards", async () => {
+        // The hung check survives its first evaluation when the connection
+        // showed read activity (it re-arms). Closing the connection must
+        // clear even THAT re-armed timer — no timer and no listener of ours
+        // survives close, so advancing the clock afterwards fires nothing.
+        const clock = createManualClock();
+        const { peer, conn } = await startConnection({
+            clock,
+            prefacePing: { idleMs: 100, hungMs: 5_000 },
+        });
+        const seen: Frame[] = [];
+        const reader = (async () => {
+            for (;;) {
+                seen.push(await peer.read());
+            }
+        })().catch(() => {
+            // conn.close() shuts the transport — the reader's normal exit.
+        });
+        clock.advance(101);
+        const req = conn.request(GET("/closing-rearmed"));
+        await settleUntil(() => seen.length >= 2);
+        expect(seen[0]).toMatchObject({ type: FrameType.PING, opaqueData: 1n });
+        expect(seen[1]?.type).toBe(FrameType.HEADERS);
+        await respond(peer.write, (seen[1] as Extract<Frame, { type: typeof FrameType.HEADERS }>).streamId);
+        expect((await req).statusCode).toBe(200);
+        await tick(); // lastRead anchored at 101; ping 1n still un-ACKed
+        // An unrelated inbound frame 1s later: read activity since the ping.
+        clock.advance(1_000); // monotonic 1_101
+        await peer.write({
+            type: FrameType.SETTINGS,
+            flags: 0,
+            streamId: STREAM0,
+            ack: false,
+            settings: { [Http2Settings.MAX_CONCURRENT_STREAMS]: 7 },
+        });
+        await tick(); // client reads it (lastRead := 1_101) and answers
+        // First evaluation at 101 + 5_000 = 5_101: read silence is only 4_000
+        // and the SETTINGS read postdates the previous check → RE-ARM, which
+        // schedules the next evaluation at 1_101 + 5_000 = 6_101.
+        clock.advance(4_000);
+        expect(clock.pendingTimers()).toBe(1); // the re-armed check is pending
+        expect(conn.manager.listenerCount("pingAck")).toBe(1);
+        await conn.close();
+        // close() cleared even the RE-ARMED timer and the pingAck listener.
+        expect(clock.pendingTimers()).toBe(0);
+        expect(conn.manager.listenerCount("pingAck")).toBe(0);
+        // The close rejected the request normally — NOT with a ping timeout.
+        // (req already resolved; this proves close() alone rejects new work.)
+        await expect(conn.request(GET("/after-close"))).rejects.toBeInstanceOf(ConnectionClosedError);
+        // The response's WINDOW_UPDATEs and the SETTINGS-ACK answer trail in
+        // the wire; judge by the significant prefix (PING, HEADERS, then
+        // close()'s GOAWAY) — the same background rules as readFrameWhere.
+        const significant = (): Frame[] =>
+            seen.filter((frame) => frame.type !== FrameType.WINDOW_UPDATE && frame.type !== FrameType.SETTINGS);
+        await settleUntil(() => significant().length >= 3);
+        expect(significant()[2]?.type).toBe(FrameType.GOAWAY);
+        // Far past idleMs + hungMs the cleared re-armed evaluation fires
+        // nothing: no teardown, no events, nothing on the wire beyond the GOAWAY.
+        clock.advance(60_000);
+        await tick();
+        expect(significant().length).toBe(3);
+        void reader;
+    });
+
     it("10. non-empty DATA after idle rides behind one PING; an empty-body request emits no DATA frame to ping", async () => {
         const clock = createManualClock();
         const { peer, conn } = await startConnection({ clock, prefacePing: {} });

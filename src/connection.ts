@@ -168,10 +168,14 @@ function validatePrefacePingMs(option: string, value: number): number {
  * Exactness vs Chromium 140.0.7339.100 (net/spdy/spdy_session.cc), two
  * deliberate deviations so the mirror is honestly scoped:
  * 1. Chromium calls MaybeSendPrefacePing from TWO places on the request path
- *    (before HEADERS and before non-empty DATA) AND from the
- *    CheckConnectionStatus heartbeat (spdy_session.cc ≈ line 3359) that
- *    periodically pings to detect broken connections — that heartbeat applies
- *    to bidirectional-stream/WebSocket-style sessions and is NOT mirrored
+ *    (before HEADERS and before non-empty DATA) AND from the broken-connection
+ *    heartbeat: CheckConnectionStatus (spdy_session.cc ≈ line 3359) calls it
+ *    and reschedules itself every heartbeat_interval_, but runs only on
+ *    network-activity wakeups — MaybeCheckConnectionStatus (≈ line 2379)
+ *    calls it when NetworkChangeNotifier::IsDefaultNetworkActive() and
+ *    otherwise defers to the next wakeup via OnDefaultNetworkActive — for
+ *    sessions where the application enabled broken-connection detection
+ *    (enable_ping_based_connection_checking_). That heartbeat is NOT mirrored
  *    here: this controller implements only the two request-path trigger
  *    points, no heartbeat.
  * 2. Chromium's OnPing treats ANY PING ACK arriving while a ping is in
