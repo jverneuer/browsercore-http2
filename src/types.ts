@@ -86,6 +86,16 @@ export interface HeadersFrame extends BaseFrame {
      * (RFC 7540 §6.2). Absent → the payload is the bare header block.
      */
     readonly priority?: PriorityFields;
+    /**
+     * Padding octets following the header block fragment (RFC 9113 §6.2) —
+     * present only when the PADDED flag (0x8) is set; the value is EXACTLY the
+     * 8-bit Pad Length field, i.e. the number of trailing zero octets AFTER
+     * the field byte itself (the frame grows by `1 + padLength` octets).
+     * Absent → no PADDED flag and no Pad Length byte. On the wire the padding
+     * octets MUST be zero (RFC 9113 §6.2); this field carries their count, not
+     * their bytes — the serializer writes the zeros itself.
+     */
+    readonly padLength?: number;
     readonly payload: Uint8Array;
 }
 
@@ -514,6 +524,27 @@ export interface Http2Options {
      * 256). Absent → HEADERS without the flag or block (backwards compatible).
      */
     readonly initialPriority?: PriorityFields;
+    /**
+     * Padding octets appended to every request HEADERS frame (RFC 9113 §6.2):
+     * when set to 1..255 every request HEADERS sets the PADDED flag (0x8) and
+     * carries the Pad Length byte (the same value) followed by that many zero
+     * octets after the header block fragment — the frame grows by
+     * `1 + headersPadding` octets. `0`/absent → no PADDED flag, no Pad Length
+     * byte (the default wire shape).
+     *
+     * Profile note: the Chrome 131/140 oracle captures show Chrome's request
+     * HEADERS WITHOUT the PADDED flag (flags 0x25 — see
+     * browsercore-testing captures/chrome-131/oracle_capture.reference.json),
+     * and Chromium 140 cannot pad HEADERS at all (its HEADERS IR carries no
+     * padding fields — net/spdy/spdy_session.cc CreateHeaders sets none), so
+     * Chrome-mirroring profiles leave this unset. The knob exists for profiles
+     * whose own capture data declares padding.
+     *
+     * Must be an integer 0..255 (the Pad Length field is one byte — RFC 9113
+     * §6.2); anything else rejects `connectHttp2` with `InvalidOptionError`
+     * before a single byte reaches the transport.
+     */
+    readonly headersPadding?: number;
     /**
      * Order of regular (non-pseudo) headers in request HEADERS frames. Headers
      * named here are emitted first (in this order); any remaining headers
