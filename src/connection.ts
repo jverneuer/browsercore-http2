@@ -49,7 +49,14 @@ import {
     type PrefacePingOptions,
     type PriorityFields,
 } from "./types.js";
-import { parseFrame, parseFrameHeader, serializeFrame, FRAME_HEADER_LENGTH } from "./frame/frame.js";
+import {
+    parseFrame,
+    parseFrameHeader,
+    serializeFrame,
+    FRAME_HEADER_LENGTH,
+    MAX_HEADERS_PAD_LENGTH,
+    MAX_PRIORITY_WEIGHT,
+} from "./frame/frame.js";
 import { HpackDecoder, HpackEncoder, HpackError } from "./hpack/hpack.js";
 import type { HeaderField } from "./hpack/types.js";
 import { DEFAULT_TABLE_SIZE_LIMIT } from "./hpack/dynamic-table.js";
@@ -143,6 +150,45 @@ function validatePrefacePingMs(option: string, value: number): number {
         throw new InvalidOptionError(option, value, "a non-negative finite number of milliseconds");
     }
     return value;
+}
+
+/**
+ * Validate `headersPadding`. The Pad Length field is one byte (RFC 9113 §6.2),
+ * so anything outside 0..255 would either never fit the field or silently
+ * wrap via `& 0xff` — a wire-visible fingerprint break. Typed
+ * `InvalidOptionError` at connect, before a single byte reaches the transport.
+ */
+function validateHeadersPadding(value: number): number {
+    if (!Number.isInteger(value) || value < 0 || value > MAX_HEADERS_PAD_LENGTH) {
+        throw new InvalidOptionError("headersPadding", value, `an integer 0..${MAX_HEADERS_PAD_LENGTH}`);
+    }
+    return value;
+}
+
+/**
+ * Validate the `initialPriority` fields that go on the wire. `weight` is the
+ * 8-bit on-the-wire byte (RFC 9113 §6.2 + RFC 7540 §6.2: the field value plus
+ * one is the logical weight between 1 and 256 — the Chrome 131/140 oracle's
+ * logical weight 256 is 0xff here) and `streamDependency` is a 31-bit stream
+ * id (RFC 9113 §5.3); out-of-range values would silently truncate in the
+ * serializer, so they are rejected at connect with `InvalidOptionError`
+ * instead.
+ */
+function validateInitialPriority(priority: PriorityFields): void {
+    if (!Number.isInteger(priority.weight) || priority.weight < 0 || priority.weight > MAX_PRIORITY_WEIGHT) {
+        throw new InvalidOptionError(
+            "initialPriority.weight",
+            priority.weight,
+            `an integer 0..${MAX_PRIORITY_WEIGHT} (the on-the-wire byte)`,
+        );
+    }
+    if (!Number.isInteger(priority.streamDependency) || priority.streamDependency < 0 || priority.streamDependency > 0x7fffffff) {
+        throw new InvalidOptionError(
+            "initialPriority.streamDependency",
+            priority.streamDependency,
+            "a 31-bit unsigned integer",
+        );
+    }
 }
 
 /**
@@ -413,6 +459,14 @@ export class Http2ConnectionImpl implements Http2Connection {
      * `{ exclusive: true, streamDependency: 0, weight: 0xff }`).
      */
     private readonly initialPriority: PriorityFields | undefined;
+    /**
+     * Trailing padding octets for every request HEADERS frame (PADDED flag 0x8
+     * + Pad Length byte + that many zero octets), or undefined for bare
+     * HEADERS. The Chrome 131/140 oracle sends NO HEADERS padding (flags 0x25;
+     * see Http2Options.headersPadding), so Chrome-mirroring profiles leave
+     * this unset — profiles with capture-backed padding data set it.
+     */
+    private readonly headersPadding: number | undefined;
     /** Whether to use incremental indexing for regular headers. */
     private readonly hpackIndexing: boolean | undefined;
     /**
@@ -458,7 +512,18 @@ export class Http2ConnectionImpl implements Http2Connection {
         });
         this.pseudoHeaderOrder = options.pseudoHeaderOrder;
         this.headerOrder = options.headerOrder;
+        // HEADERS wire fields (priority block + padding) are validated here —
+        // the constructor runs before connectHttp2 writes the first preface
+        // byte, so an out-of-range value fails the connect with a typed
+        // InvalidOptionError instead of silently truncating in the serializer.
+        if (options.initialPriority !== undefined) {
+            validateInitialPriority(options.initialPriority);
+        }
         this.initialPriority = options.initialPriority;
+        // `0` is the OFF value — normalize it away so sendHeaders raises the
+        // PADDED flag exactly when real padding octets follow the block.
+        const padding = options.headersPadding;
+        this.headersPadding = padding === undefined || padding === 0 ? undefined : validateHeadersPadding(padding);
         this.hpackIndexing = options.hpackIndexing;
         this.hpackEncoder = new HpackEncoder({
             maxTableSize: options.hpackMaxTableSize,
@@ -592,16 +657,25 @@ export class Http2ConnectionImpl implements Http2Connection {
         // PRIORITY (0x20) only when initialPriority is configured — the frame
         // serializer then prefixes the 5-byte priority block to the header
         // block (RFC 7540 §6.2). Absent → bare HEADERS (backwards compatible).
+        // PADDED (0x8) only when headersPadding is configured — the serializer
+        // then writes the Pad Length byte first and the zero octets after the
+        // block (RFC 9113 §6.2). Chrome 131/140 sends neither padding nor a
+        // PADDED flag, so Chrome-mirroring configs leave both off.
         const priority = this.initialPriority;
-        const flags = 0x4 | (endStream ? 0x1 : 0) | (priority === undefined ? 0 : 0x20);
+        const padding = this.headersPadding;
+        const flags = 0x4
+            | (endStream ? 0x1 : 0)
+            | (priority === undefined ? 0 : 0x20)
+            | (padding === undefined ? 0 : 0x8);
         this.sendFrame({
             type: FrameType.HEADERS,
             flags,
             streamId,
             endHeaders: true,
             endStream,
-            padded: false,
+            padded: padding !== undefined,
             ...(priority === undefined ? {} : { priority }),
+            ...(padding === undefined ? {} : { padLength: padding }),
             payload: encoded,
         });
     }
@@ -972,7 +1046,8 @@ export async function connectHttp2(options: Http2Options): Promise<Http2Connecti
     const clock = options.clock ?? systemClock;
     // Validate + resolve the preface-ping config FIRST: an invalid option must
     // fail the connect with a typed InvalidOptionError before a single byte
-    // reaches the transport.
+    // reaches the transport. The HEADERS wire fields (padding + priority) are
+    // validated by the connection constructor below — also before any byte.
     const prefacePing = new PrefacePingController(options.prefacePing, clock);
     const id = `http2_${clock.now().toString(36)}` as Http2ConnectionId;
     const timeoutMs = options.settingsAckTimeoutMs ?? DEFAULT_SETTINGS_ACK_TIMEOUT_MS;

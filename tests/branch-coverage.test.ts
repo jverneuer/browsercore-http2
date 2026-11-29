@@ -356,12 +356,15 @@ describe("frame decode flag branches", () => {
             endHeaders: true,
             endStream: true,
             padded: true,
-            payload: new Uint8Array(0),
+            // A PADDED payload must carry at least the Pad Length byte
+            // (RFC 9113 §6.2) — 0 = zero padding octets, empty fragment.
+            payload: new Uint8Array([0]),
         };
         const parsed = parseFrame(serializeFrame(frame));
         expect((parsed as { endHeaders: boolean }).endHeaders).toBe(true);
         expect((parsed as { endStream: boolean }).endStream).toBe(true);
         expect((parsed as { padded: boolean }).padded).toBe(true);
+        expect((parsed as { padLength: number }).padLength).toBe(0);
     });
 
     it("decodes a PUSH_PROMISE frame with PADDED flag", () => {
