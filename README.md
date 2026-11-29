@@ -114,11 +114,15 @@ a dynamic table size update once per change and is clamped to the peer's
 
 ### Request HEADERS priority + padding
 
-The request HEADERS frame mirrors Chrome 140 on the wire. With the
-`initialPriority` option, every request HEADERS frame sets the PRIORITY flag
+The request HEADERS frame carries the priority block Chrome 140 sends on
+every request when `initialPriority` is set, and optional padding via
+`headersPadding`; with neither option the frame is unchanged. With
+`initialPriority` set, every request HEADERS frame sets the PRIORITY flag
 (0x20) and carries the 5-byte priority block before the header block fragment:
 `{ exclusive: true, streamDependency: 0, weight: 0xff }` for chrome-140
-(logical weight 256 — `weight` is the on-the-wire byte, RFC 9113 §5.2.1).
+(logical weight 256 — `weight` is the on-the-wire byte; the encoding is
+RFC 9113 §6.2 together with RFC 7540 §6.2: add one to the field value to
+obtain the logical weight between 1 and 256).
 Chrome attaches the block to every stream-creating HEADERS (Chromium 140
 net/spdy/spdy_session.cc, `CreateHeaders`: `has_priority = true` on every
 request); so does this package — on every `request()`, never once per

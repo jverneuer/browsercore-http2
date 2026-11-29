@@ -167,11 +167,12 @@ function validateHeadersPadding(value: number): number {
 
 /**
  * Validate the `initialPriority` fields that go on the wire. `weight` is the
- * 8-bit on-the-wire byte (RFC 9113 §5.2.1: logical weight 1..256 encodes as
- * 0..255 — the Chrome 131/140 oracle's logical weight 256 is 0xff here) and
- * `streamDependency` is a 31-bit stream id (RFC 9113 §5.3); out-of-range
- * values would silently truncate in the serializer, so they are rejected at
- * connect with `InvalidOptionError` instead.
+ * 8-bit on-the-wire byte (RFC 9113 §6.2 + RFC 7540 §6.2: the field value plus
+ * one is the logical weight between 1 and 256 — the Chrome 131/140 oracle's
+ * logical weight 256 is 0xff here) and `streamDependency` is a 31-bit stream
+ * id (RFC 9113 §5.3); out-of-range values would silently truncate in the
+ * serializer, so they are rejected at connect with `InvalidOptionError`
+ * instead.
  */
 function validateInitialPriority(priority: PriorityFields): void {
     if (!Number.isInteger(priority.weight) || priority.weight < 0 || priority.weight > MAX_PRIORITY_WEIGHT) {

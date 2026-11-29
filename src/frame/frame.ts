@@ -78,8 +78,9 @@ function concatPayloads(a: Uint8Array, b: Uint8Array): Uint8Array {
 export const MAX_HEADERS_PAD_LENGTH = 255;
 
 /**
- * The maximum value of the priority Weight field — one byte (RFC 9113 §5.2.1
- * encodes the logical weight 1..256 as this 8-bit field minus one).
+ * The maximum value of the priority Weight field — one byte. The encoding is
+ * RFC 9113 §6.2 together with RFC 7540 §6.2: the field value plus one is the
+ * logical weight between 1 and 256.
  */
 export const MAX_PRIORITY_WEIGHT = 255;
 

@@ -13,8 +13,11 @@
  *   `has_priority = true` unconditionally (≈line 1077) and the SpdyHeadersIR
  *   setters (≈lines 1092-1096) attach weight/parent/exclusive on EVERY
  *   stream-creating HEADERS — the write path (SpdyStream::SendRequestHeaders →
- *   EnqueueStreamWrite(HEADERS) → CreateHeaders) sets no padding anywhere; the
- *   HEADERS IR at the pinned quiche revision carries no padding fields at all.
+ *   EnqueueStreamWrite(HEADERS) → CreateHeaders) sets no padding anywhere. The
+ *   pinned-quiche SpdyHeadersIR carries padding fields (padded_,
+ *   padding_payload_len_, set_padding_len — spdy_protocol.h ≈691-728, and
+ *   spdy_framing.cc serializes PADDED HEADERS), but Chromium 140 never sets
+ *   them: `set_padding_len` has no call sites in spdy_session.cc.
  *   Issue #33's "Chrome adds small padding to initial HEADERS frames" is
  *   contradicted by BOTH the capture and the source — the capture wins, so the
  *   chrome-140 wire shape has NO padding; `headersPadding` exists for profiles

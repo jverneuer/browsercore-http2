@@ -535,10 +535,11 @@ export interface Http2Options {
      * Profile note: the Chrome 131/140 oracle captures show Chrome's request
      * HEADERS WITHOUT the PADDED flag (flags 0x25 — see
      * browsercore-testing captures/chrome-131/oracle_capture.reference.json),
-     * and Chromium 140 cannot pad HEADERS at all (its HEADERS IR carries no
-     * padding fields — net/spdy/spdy_session.cc CreateHeaders sets none), so
-     * Chrome-mirroring profiles leave this unset. The knob exists for profiles
-     * whose own capture data declares padding.
+     * and Chromium 140 never pads HEADERS (quiche's SpdyHeadersIR carries
+     * padding fields, but `set_padding_len` has no call sites in
+     * net/spdy/spdy_session.cc), so Chrome-mirroring profiles leave this
+     * unset. The knob exists for profiles whose own capture data declares
+     * padding.
      *
      * Must be an integer 0..255 (the Pad Length field is one byte — RFC 9113
      * §6.2); anything else rejects `connectHttp2` with `InvalidOptionError`
