@@ -12,7 +12,7 @@ the intended behavior lives in the types — never in tribal knowledge or hidden
 
 ## 1. Strict compiler — never relax it
 
-Every `tsconfig.json` inherits `tsconfig.base.json`, which carries:
+This repo's `tsconfig.json` sets the strict flags directly:
 
 ```json
 {
@@ -173,17 +173,17 @@ Errors are part of the API. Define them in each package's `errors.ts`.
 Domain (pure protocol logic) knows nothing of AWS / HTTP / DDB / sockets. Infrastructure
 adapts. The protocol state machines stay I/O-free so they're unit-testable.
 
-**Within this repo**, the dependency graph flows upward only — never sideways or downward:
+**Within the polyrepo**, the dependency graph flows upward only — never sideways or downward:
 
 ```
-@browsercore/fetch
-  └─ @browsercore/http2  @browsercore/http1  @browsercore/cookies  @browsercore/profiles
-        └─ @browsercore/tls
-              └─ @browsercore/crypto  @browsercore/transport
-                    └─ node:net / node:crypto
+@browsercore/fetch                (layer 3)
+  └─ @browsercore/http2           (layer 2 — this package)
+        └─ @browsercore/transport (layer 1)  @browsercore/crypto  @browsercore/contracts (layer 0)
 ```
 
-A package may only import from packages *below* it in this graph.
+A package may only import from packages *below* it in this graph. No
+protocol package imports `node:*` builtins — runtime adapters are
+injected by browsersmith, the composition root.
 
 ## 19. Documentation: why, not what
 

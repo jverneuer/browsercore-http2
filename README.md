@@ -24,12 +24,13 @@ a test double.
 ## Public API
 
 ```ts
-import { connectHttp2, GoawayReceivedError } from "@browsercore/http2";
+import { connectHttp2, Http2Settings, GoawayReceivedError } from "@browsercore/http2";
 
 const conn = await connectHttp2({
     transport,
+    crypto,
     events,
-    initialSettings: { ENABLE_PUSH: 0 },
+    initialSettings: { [Http2Settings.ENABLE_PUSH]: 0 },
 });
 
 const res = await conn.request({
@@ -64,13 +65,36 @@ await conn.close();
 | `FlowControlError` | class | Send exceeded window |
 | `FrameParseError` | class | Malformed frame |
 | `SettingsAckTimeoutError` | class | SETTINGS ACK timed out |
-| `Http2PingTimeoutError` | class | Preface PING drew no read within `hungMs` — connection presumed dead |
+| `Http2PingTimeoutError` | class | Preface PING drew no read within `hungMs` — connection presumed dead (`kind: "PingTimeout"`, carries `idleMs`/`hungMs`) |
 | `InvalidOptionError` | class | An option value is invalid (raised at connect, before any byte is written) |
+| `ConnectionClosedError` | class | `request()`/`ping()` on a closing or closed connection |
+| `StreamClosedError` | class | Frames for, or a response expected from, an already-torn-down stream (carries `streamId`) |
+| `MalformedHeadersError` | class | Duplicate pseudo-header in a decoded header block (RFC 9113 §8.3; stream-local — the connection survives) |
 | `HpackEncoderOptions` | interface | HPACK encoder config (table size, Huffman toggle) |
 | `PrefacePingOptions` | interface | `prefacePing` option config (`idleMs`, `hungMs`) |
 | `EncodeHeadersOptions` | interface | `encodeHeaders()` options (indexing, Huffman, table size) |
 | `PriorityFrameSpec` | interface | PRIORITY frame spec for preface sequencing |
 | `generateHttp2GreaseValue()` | function | RFC 8701 GREASE value generator (0x?a?a pattern) |
+| `Http2ConnectionImpl` | class | Concrete `Http2Connection` implementation |
+| `Http2Options` | interface | Options for `connectHttp2()` (see below) |
+| `Http2Request` / `Http2Response` | interfaces | Request / response shapes (`Http2Response`: `statusCode`, `headers`, `body`) |
+| `Http2ConnectionId` / `Http2StreamId` | branded types | Opaque connection / stream identifiers |
+| `Http2Settings` | const object | SETTINGS id table (`HEADER_TABLE_SIZE` 0x1 … `MAX_HEADER_LIST_SIZE` 0x6, RFC 7540 §6.5.2) |
+| `Http2SettingsKey` / `Http2SettingsMap` | types | The settings-id union / a settings map keyed by it |
+| `StreamCloseReason` | discriminated union | Why a stream ended |
+| `FRAME_HEADER_LENGTH` / `DEFAULT_MAX_FRAME_SIZE` | consts | `9` (frame header bytes) / `16_384` (RFC 7540 default max frame size) |
+| `FrameHeader` | interface | Parsed frame header (type, flags, streamId, length) |
+| `parseFrame()` / `parseFrameHeader()` / `serializeFrame()` | functions | Frame wire codecs |
+| `HpackDecoder` / `HpackEncoder` | classes | The connection-scoped HPACK codec pair (RFC 7541 §4) |
+| `decodeHeaders()` / `encodeHeaders()` | functions | One-shot header-block decode / encode |
+| `HeaderField` / `HeaderBlock` / `DecodedHeaderPair` | types | HPACK field, header block, and ordered decoded pair |
+| `DecodedHeaders` / `DecodedHeadersImpl` | interface + class | Response header container: last-wins flat `ReadonlyMap` view plus `getHeaderValues(name)` (every value, wire order) |
+| `createStreamManager()` | function | Stream lifecycle, flow control and HPACK decode hub |
+| `Http2Stream` / `StreamManager` / `StreamManagerDeps` | interfaces | The stream-manager surface and its injected deps |
+| `DataFrame` / `HeadersFrame` / `PriorityFrame` / `RstStreamFrame` / `SettingsFrame` / `PushPromiseFrame` / `PingFrame` / `GoawayFrame` / `WindowUpdateFrame` / `ContinuationFrame` / `BaseFrame` | types | The typed frame variants behind `Frame` |
+| `Clock` / `TimerHandle` | re-export | The canonical `@browsercore/contracts` time contracts |
+| `systemClock` | const | Default `Clock` — the platform globals |
+| `createId()` / `assertNever()` | functions | Connection-id helper / discriminated-union exhaustiveness check |
 
 ## Browser impersonation
 
@@ -78,9 +102,16 @@ await conn.close();
 vector in the HTTP/2 wire fingerprint:
 
 ```ts
+import { connectHttp2 } from "@browsercore/http2";
+import type { Http2StreamId } from "@browsercore/http2";
+
+// Stream ids are branded: cast plain numbers at the boundary.
+const ID = (n: number): Http2StreamId => n as Http2StreamId;
+
 await connectHttp2({
     transport,
     crypto,
+    events,
     // SETTINGS frame: explicit id order + optional GREASE. Only listed ids
     // are emitted; unlisted settings are dropped (browsers send a fixed set).
     settingsOrder: [0x1, 0x3, 0x4, 0x5, 0x6],
@@ -165,33 +196,30 @@ net/spdy/spdy_session.cc, `MaybeSendPrefacePing`; 10 s idle =
 `kDefaultConnectionAtRiskOfLossSeconds`, 10 s hung =
 `kHungIntervalSeconds`). If nothing — neither the ACK nor any other frame —
 is read for 10 s after that PING, Chrome drains the session
-(`ERR_HTTP2_PING_FAILED`). This package never did, which is a visible wire
-difference from Chrome on the first request after an idle period.
+(`ERR_HTTP2_PING_FAILED`). This package mirrors that behaviour behind the
+opt-in `prefacePing` option; without the option no such PING is written.
 
-Two deliberate tightenings keep the mirror exact. First, this implements
-only the two request-path trigger points of `MaybeSendPrefacePing` (HEADERS
-and non-empty DATA). Chromium reaches a third call site from the
-broken-connection heartbeat: `CheckConnectionStatus` (spdy_session.cc ≈
-line 3359) calls it and reschedules itself every `heartbeat_interval_`,
-but runs only on network-activity wakeups — `MaybeCheckConnectionStatus`
-(≈ line 2379) calls it when `NetworkChangeNotifier::IsDefaultNetworkActive()`
-and otherwise defers to the next wakeup via `OnDefaultNetworkActive` — for
-sessions where the application enabled broken-connection detection
-(`enable_ping_based_connection_checking_`). That heartbeat is not
-implemented here. Second, where Chromium's `OnPing` treats ANY PING ACK
-arriving while a ping is in flight as the answer to it, this implementation
-matches the ACK's opaque data against the in-flight ping's id — stricter,
-and deliberate, so a stray ACK (the echo of `ping()`'s random data, or a
-server-ping echo) can never clear the hung check.
+Scope, against the same Chromium source: the two request-path trigger
+points of `MaybeSendPrefacePing` (HEADERS and non-empty DATA) are
+implemented. Chromium's third call site — the broken-connection heartbeat
+`CheckConnectionStatus` (spdy_session.cc ≈ line 3359), rescheduled every
+`heartbeat_interval_` but run only on network-activity wakeups via
+`MaybeCheckConnectionStatus` (≈ line 2379) for sessions with
+`enable_ping_based_connection_checking_` — is not implemented here. And
+where Chromium's `OnPing` treats ANY PING ACK arriving while a ping is in
+flight as the answer to it, this implementation matches the ACK's opaque
+data against the in-flight ping's id, so a stray ACK (the echo of
+`ping()`'s random data, or a server-ping echo) can never clear the hung
+check.
 
-Enable the mirrored behaviour with the opt-in `prefacePing` option (0.2.16):
+Enable the mirrored behaviour with the opt-in `prefacePing` option:
 
 ```ts
 const conn = await connectHttp2({
     transport,
     crypto,
     events,
-    // Absent/undefined → OFF (byte-for-byte the old behaviour). `{}` → ON
+    // Absent/undefined → OFF. `{}` → ON
     // with both defaults (10_000 ms).
     prefacePing: {
         idleMs: 10_000, // PING before HEADERS/DATA when nothing read this long
@@ -223,7 +251,7 @@ Both values must be non-negative finite numbers of milliseconds — anything
 else makes `connectHttp2()` reject with `InvalidOptionError` before a single
 byte reaches the transport.
 
-## Response-headers observer (`onResponseHeaders`, 0.2.17)
+## Response-headers observer (`onResponseHeaders`)
 
 `conn.request()` settles only after the whole response is materialised, so a
 rejection cannot say whether response headers had already arrived. Chrome's
@@ -256,7 +284,8 @@ Contract:
 - Never fired when the stream ends or fails before any response HEADERS
   (RST_STREAM, connection death, malformed response block), never for the
   client's own request HEADERS, and never for server-pushed streams.
-- Absent/undefined → zero behaviour change: no extra frames on the wire.
+- Absent/undefined → the observer is inert: no extra frames on the wire, no
+  extra state transitions.
 - A throwing observer cannot break the connection: the throw is caught at the
   notify site — never in the frame-dispatch path, where an error is fatal for
   the whole connection (RFC 7540 §5.4.1) — that one request rejects with
@@ -268,8 +297,7 @@ Contract:
 
 ### How `request()` rejects when the connection dies before response headers
 
-Every statement below is verified against the code, not from memory. The
-fatal path keeps typed errors of this package — every `Http2Error` subclass
+The fatal path keeps typed errors of this package — every `Http2Error` subclass
 plus `HpackError` — AS-IS, and keeps transport failures un-wrapped. The one
 normalisation: a wire-decode/dispatch error that is NOT already typed (for
 example the raw `RangeError` a truncated frame payload raises inside the
@@ -284,7 +312,7 @@ validation) is re-raised as `FrameParseError` with the original error as
 | Opt-in `prefacePing` hung check drains the connection | `Http2PingTimeoutError` — `kind: "PingTimeout"`, carries `idleMs`/`hungMs` | `instanceof` / `kind` |
 | Transport failure (socket error, reset, close) through the fatal path | **The underlying transport error, un-wrapped** — a plain `Error`, NOT an `Http2Error`, carrying NO `kind`. Match by `instanceof Error` plus message/identity | not an `Http2Error` |
 | Malformed inbound frame — payload fails frame decoding (e.g. truncated `RST_STREAM`/`PING`/`WINDOW_UPDATE` payload) or an untyped dispatch failure (fatal path) | `FrameParseError` — `kind: "FrameParseError"`; when the decoder raised a raw error (e.g. `RangeError` from a truncated payload) the original error is preserved as `cause` | `instanceof` / `kind` |
-| Undecodable HPACK block (fatal dispatch error) | `HpackError` — `kind: "HpackError"`; defined in this package but NOT an `Http2Error` subclass, and passed through as-is | `instanceof` / `kind` |
+| Undecodable HPACK block (fatal dispatch error) | `HpackError` — `kind: "HpackError"`; defined in this package (`hpack/error.ts`, re-exported by the `hpack` barrel but not by the package barrel) and NOT an `Http2Error` subclass, passed through as-is | match by `kind` |
 | `request()` on a closing/closed connection | `ConnectionClosedError` — or `GoawayReceivedError` when a GOAWAY had been received | `instanceof` / `kind` |
 
 ## Dependency graph
@@ -292,22 +320,22 @@ validation) is re-raised as `FrameParseError` with the original error as
 ```
 @browsercore/http2
   ├─ @browsercore/transport
-  │     └─ node:net / node:dns / node:crypto
-  └─ @browsercore/contracts
+  ├─ @browsercore/contracts
+  ├─ zod (wire-schema validation, src/schemas.ts)
+  └─ @browsercore/crypto (declared in package.json, not imported by any module)
 ```
 
 `@browsercore/contracts` supplies the `EventProvider` interface the package
 implements (injected, never imported from a concrete `node:events` backend)
 and the canonical `Clock` injected via `Http2Options.clock` (see below).
-No other `@browsercore/*` packages are imported.
+No other `@browsercore/*` packages are imported; the package imports no
+`node:*` builtins.
 
-## Canonical Clock (0.2.14)
+## Canonical Clock
 
-Since 0.2.14 `Http2Options.clock` is typed as the canonical `Clock` from
+`Http2Options.clock` is typed as the canonical `Clock` from
 `@browsercore/contracts`, the single time interface every protocol package
-injects (the replaceability audit's five package-local Clock shapes are being
-collapsed onto it). The local `{ now, setTimeout(cb, ms), clearTimeout }`
-subset http2 used to declare is gone; the canonical surface is:
+injects. The canonical surface:
 
 - `now()`, wall-clock epoch ms (timestamps, ids)
 - `monotonic()`, monotonic ms (elapsed/deadline math; never compare against `now()`)
@@ -319,10 +347,8 @@ subset http2 used to declare is gone; the canonical surface is:
 http2 uses `now()` (connection ids) and `setTimeout`/`clearTimeout` (the
 SETTINGS-ACK quiet timeout). The default `systemClock` delegates to the
 platform globals (`Date.now()`, `performance.now()`, global timers) and
-implements the full shape, so callers that previously passed a
-callback-first `{ now, setTimeout, clearTimeout }` object must flip their
-`setTimeout` to ms-first and return an opaque handle (import `Clock` /
-`TimerHandle` from `@browsercore/contracts`, re-exported by this package).
+implements the full shape. `Clock` / `TimerHandle` are re-exported from this
+package's barrel for implementers.
 
 ## Position in BrowserCore
 
