@@ -72,6 +72,36 @@ function concatPayloads(a: Uint8Array, b: Uint8Array): Uint8Array {
     return out;
 }
 
+/**
+ * The maximum value of the HEADERS Pad Length field — one byte (RFC 9113 §6.2).
+ */
+export const MAX_HEADERS_PAD_LENGTH = 255;
+
+/**
+ * The maximum value of the priority Weight field — one byte. The encoding is
+ * RFC 9113 §6.2 together with RFC 7540 §6.2: the field value plus one is the
+ * logical weight between 1 and 256.
+ */
+export const MAX_PRIORITY_WEIGHT = 255;
+
+/**
+ * Wrap the HEADERS payload with padding when the PADDED flag is set (RFC 9113
+ * §6.2): the 8-bit Pad Length field (the count of trailing zero octets,
+ * excluding the field byte itself) goes FIRST in the payload, before the
+ * priority block and the field block fragment, and `padLength` zero octets
+ * follow — the RFC mandates zeros on send, and the zero-initialized Uint8Array
+ * guarantees exactly that without copying padding bytes around.
+ */
+function wrapHeadersPayloadWithPadding(
+    inner: Uint8Array,
+    padLength: number,
+): Uint8Array {
+    const out = new Uint8Array(1 + inner.length + padLength);
+    out[0] = padLength;
+    out.set(inner, 1);
+    return out;
+}
+
 /** Serialize just the payload — dispatches on frame type. */
 function serializePayload(frame: Frame): Uint8Array {
     switch (frame.type) {
@@ -79,14 +109,24 @@ function serializePayload(frame: Frame): Uint8Array {
         case FrameType.PUSH_PROMISE:
         case FrameType.CONTINUATION:
             return frame.payload;
-        case FrameType.HEADERS:
-            // With the PRIORITY flag (0x20) the wire payload is the 5-byte
-            // priority block followed by the header block fragment (RFC 7540
-            // §6.2) — the Chrome 131/140 oracle sends flags 0x25 with
-            // { exclusive: 1, dependency 0, weight 0xff } on requests.
-            return frame.priority === undefined
-                ? frame.payload
-                : concatPayloads(serializePriorityFields(frame.priority), frame.payload);
+        case FrameType.HEADERS: {
+            // Wire payload layout (RFC 9113 §6.2, HEADERS Frame figure):
+            //   [Pad Length (8)] [priority block] [field block fragment] [padding]
+            // The PRIORITY flag (0x20) puts the 5-byte priority block before
+            // the fragment — the Chrome 131/140 oracle sends flags 0x25 with
+            // { exclusive: 1, dependency 0, weight 0xff } on requests. The
+            // PADDED flag (0x8) puts the Pad Length byte first and `padLength`
+            // zero octets after the fragment; its presence — not the `padded`
+            // boolean — is the serialize-side source of truth, mirroring how
+            // `priority` drives the PRIORITY flag.
+            let inner: Uint8Array = frame.payload;
+            if (frame.priority !== undefined) {
+                inner = concatPayloads(serializePriorityFields(frame.priority), inner);
+            }
+            return frame.padLength === undefined
+                ? inner
+                : wrapHeadersPayloadWithPadding(inner, frame.padLength);
+        }
         case FrameType.PRIORITY:
             return serializePriorityFields(frame);
         case FrameType.RST_STREAM: {
@@ -245,12 +285,33 @@ function decodeFrame(type: number, flags: number, streamId: Http2StreamId, paylo
         case FrameType.DATA:
             return { type: validType, flags, streamId, payload };
         case FrameType.HEADERS: {
-            // With the PRIORITY flag (0x20) the first 5 payload bytes are the
-            // priority block, not HPACK (RFC 7540 §6.2) — expose them as
-            // `priority` and strip them so `payload` is always the bare
-            // header block fragment downstream HPACK decoding expects.
+            // Wire payload layout (RFC 9113 §6.2): [Pad Length (8)] optional
+            // 5-byte priority block (PRIORITY flag 0x20), the field block
+            // fragment, then `padLength` zero octets. Strip padding FIRST so
+            // `payload` is always the bare header block fragment downstream
+            // HPACK decoding expects — same invariant as the priority strip.
+            let body = payload;
+            let padLength: number | undefined;
+            if ((flags & 0x8) !== 0) {
+                const padLengthField = payload[0] ?? 0;
+                // RFC 9113 §6.2: "If the length of the padding is the length
+                // of the frame payload or greater, the recipient MUST treat
+                // this as a connection error of type PROTOCOL_ERROR" — and a
+                // PADDED payload too short to carry even the Pad Length byte
+                // satisfies that condition. The fatal path surfaces it as a
+                // FrameParseError like any other hostile-bytes parse failure.
+                if (padLengthField >= payload.length) {
+                    throw new FrameParseError(0, {
+                        cause: new Error(
+                            `HEADERS Pad Length ${padLengthField} consumes the whole ${payload.length}-byte payload`,
+                        ),
+                    });
+                }
+                padLength = padLengthField;
+                body = payload.subarray(1, payload.length - padLengthField);
+            }
             const hasPriority = (flags & 0x20) !== 0;
-            const priority = hasPriority ? decodePriorityFields(payload) : undefined;
+            const priority = hasPriority ? decodePriorityFields(body) : undefined;
             return {
                 type: validType,
                 flags,
@@ -258,8 +319,9 @@ function decodeFrame(type: number, flags: number, streamId: Http2StreamId, paylo
                 endHeaders: (flags & 0x4) !== 0,
                 endStream: (flags & 0x1) !== 0,
                 padded: (flags & 0x8) !== 0,
+                ...(padLength === undefined ? {} : { padLength }),
                 ...(priority === undefined ? {} : { priority }),
-                payload: hasPriority ? (payload.subarray(5) as Uint8Array) : payload,
+                payload: hasPriority ? (body.subarray(5) as Uint8Array) : body,
             };
         }
         case FrameType.PRIORITY:

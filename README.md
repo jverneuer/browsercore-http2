@@ -112,6 +112,49 @@ the peer across pooled connection reuse. `hpackMaxTableSize` is announced via
 a dynamic table size update once per change and is clamped to the peer's
 `SETTINGS_HEADER_TABLE_SIZE`.
 
+### Request HEADERS priority + padding
+
+The request HEADERS frame carries the priority block Chrome 140 sends on
+every request when `initialPriority` is set, and optional padding via
+`headersPadding`; with neither option the frame is unchanged. With
+`initialPriority` set, every request HEADERS frame sets the PRIORITY flag
+(0x20) and carries the 5-byte priority block before the header block fragment:
+`{ exclusive: true, streamDependency: 0, weight: 0xff }` for chrome-140
+(logical weight 256 — `weight` is the on-the-wire byte; the encoding is
+RFC 9113 §6.2 together with RFC 7540 §6.2: add one to the field value to
+obtain the logical weight between 1 and 256).
+Chrome attaches the block to every stream-creating HEADERS (Chromium 140
+net/spdy/spdy_session.cc, `CreateHeaders`: `has_priority = true` on every
+request); so does this package — on every `request()`, never once per
+connection. Out-of-range values (`weight` outside 0..255,
+`streamDependency` outside the 31-bit range) reject `connectHttp2()` with
+`InvalidOptionError` before a byte is written.
+
+With the `headersPadding` option (integer 0..255), every request HEADERS
+frame also sets the PADDED flag (0x8) and carries the Pad Length byte
+followed by that many zero octets after the header block fragment (RFC 9113
+§6.2 — padding octets MUST be zero on send); the frame grows by
+`1 + headersPadding` octets. `0`/absent → no PADDED flag, no Pad Length byte.
+chrome-140 leaves it unset: the Chrome capture
+(browsercore-testing `captures/chrome-131/oracle_capture.reference.json`,
+whose HTTP/2 prelude is byte-identical through 140 per
+`captures/chrome-140/http2/settings.bin`) shows request HEADERS with flags
+0x25 and no PADDED flag, and Chromium 140's HEADERS write path sets no
+padding. The knob exists for profiles whose own captures declare padding.
+
+A frame with either flag is serialized in RFC 9113 §6.2 order:
+`[Pad Length][priority block][field block fragment][padding]`. Inbound PADDED
+HEADERS are decoded with the padding stripped — a Pad Length that consumes
+the whole payload is rejected as `FrameParseError` (RFC 9113 §6.2
+PROTOCOL_ERROR) — so a decoded `payload` is always the bare header block
+fragment.
+
+Where it stops: this package sends no PRIORITY_UPDATE frames and no
+SETTINGS_DEPRECATE_HTTP2_PRIORITIES (id 9), so nothing negotiates the HEADERS
+priority block away — RFC 9218-style extended priority is not implemented.
+Header blocks are never split across CONTINUATION frames, so the priority
+block is always in the single HEADERS frame.
+
 ## Preface PING (opt-in Chrome-style connection check)
 
 Chrome never lets a request go out on a connection it has heard nothing from
