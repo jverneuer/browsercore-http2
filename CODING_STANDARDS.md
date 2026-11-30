@@ -1,16 +1,16 @@
 # TypeScript Coding Standards
 
-These rules are the standard for this codebase and **every** sub-package. Every PR,
+These rules are the standard for this codebase and every sub-package. Every PR,
 every AI-generated snippet, and every hand-written file follows them. They exist so
-the intended behavior lives in the types — never in tribal knowledge or hidden assumptions.
+the intended behavior lives in the types, never in tribal knowledge or hidden assumptions.
 
 > Design for AI modification: before committing, ask *"Could another developer or an
-> LLM understand the intended behavior without asking me?"* If not — add types, split
+> LLM understand the intended behavior without asking me?"* If not, add types, split
 > functions, clarify states, rename.
 
 ---
 
-## 1. Strict compiler — never relax it
+## 1. Strict compiler: never relax it
 
 This repo's `tsconfig.json` inherits the strict flags from `@browsercore/dev`
 (`tsconfig.build.base.json` → `tsconfig.base.json`):
@@ -26,7 +26,7 @@ This repo's `tsconfig.json` inherits the strict flags from `@browsercore/dev`
 - `noUncheckedIndexedAccess` → `arr[i]` is `T | undefined`.
 - `exactOptionalPropertyTypes` → `?` means absent-or-present, not present-and-undefined.
 
-Ambiguity creates bugs and forces LLMs to guess. **Never** override these to `false`
+Ambiguity creates bugs and forces LLMs to guess. Never override these to `false`
 in a sub-package to dodge an error. Fix the error instead.
 
 ## 2. Every important data structure has a type
@@ -61,14 +61,14 @@ function parseFrame(raw: Uint8Array): Frame {
 
 - Interfaces for real entities (`TlsConnection`, `Http2Stream`, `Cookie`).
 - Type aliases for states/constraints (`RunStatus`, `CipherSuite`).
-- If values come from a known set, encode the set — never bare `string`.
+- If values come from a known set, encode the set, never bare `string`.
 
-## 5. Model states explicitly — make invalid states unrepresentable
+## 5. Model states explicitly: make invalid states unrepresentable
 
 No "state via nullable-field combos." Use discriminated unions.
 
 ```ts
-// Bad — allows { state: "open", error: "failed" }
+// Bad: allows { state: "open", error: "failed" }
 interface Connection {
     state: string;
     stream?: Stream;
@@ -88,7 +88,7 @@ The compiler + LLM reason about every case.
 
 ## 7. Functions declare input AND output types
 
-Public functions always define both sides — no inference-only signatures on exported APIs.
+Public functions always define both sides: no inference-only signatures on exported APIs.
 
 ## 8. One function = one decision
 
@@ -102,7 +102,7 @@ own named call.
 
 ## 10. Name things explicitly
 
-`cipherSuite`, `observedRank`, `clientHello` — never `data`, `result`, `obj`.
+`cipherSuite`, `observedRank`, `clientHello`, never `data`, `result`, `obj`.
 The name is the documentation.
 
 ## 11. Prefer immutable data + `readonly`
@@ -132,7 +132,7 @@ const frame = FrameSchema.parse(raw);   // never `raw as Frame`
 type UserId = string & { __brand: "UserId" };
 ```
 
-## 14. Branded/opaque ID types — load-bearing
+## 14. Branded/opaque ID types, load-bearing
 
 Don't use bare `number`/`string` for IDs. This kills the "pass an X where a Y belongs"
 class of bug. The project uses these brands (defined per-package, see `types.ts`):
@@ -167,14 +167,14 @@ Errors are part of the API. Define them in each package's `errors.ts`.
 
 ## 17. No magic strings
 
-`if (event === Event.COLD_START)` or a string-literal union — never bare `"cold_start"`.
+`if (event === Event.COLD_START)` or a string-literal union, never bare `"cold_start"`.
 
 ## 18. Clear dependency boundaries
 
 Domain (pure protocol logic) knows nothing of AWS / HTTP / DDB / sockets. Infrastructure
 adapts. The protocol state machines stay I/O-free so they're unit-testable.
 
-**Within the polyrepo**, the dependency graph flows upward only — never sideways or downward:
+Within the polyrepo, the dependency graph flows upward only, never sideways or downward:
 
 ```
 @browsercore/fetch                (layer 3)
@@ -183,7 +183,7 @@ adapts. The protocol state machines stay I/O-free so they're unit-testable.
 ```
 
 A package may only import from packages *below* it in this graph. No
-protocol package imports `node:*` builtins — runtime adapters are
+protocol package imports `node:*` builtins; runtime adapters are
 injected by browsersmith, the composition root.
 
 ## 19. Documentation: why, not what
