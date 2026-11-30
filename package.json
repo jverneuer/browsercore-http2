@@ -1,6 +1,6 @@
 {
     "name": "@browsercore/http2",
-    "version": "0.2.19",
+    "version": "0.2.20",
     "description": "HTTP/2 framing over any duplex byte stream. No knowledge of TLS or TCP — only HPACK + framing.",
     "repository": {
         "type": "git",
@@ -47,9 +47,9 @@
         "vitest": "^4.1.10"
     },
     "dependencies": {
-        "@browsercore/contracts": "^0.2.6",
-        "@browsercore/crypto": "^0.2.6",
-        "@browsercore/transport": "0.2.12",
+        "@browsercore/contracts": "^0.2.11",
+        "@browsercore/crypto": "^0.2.9",
+        "@browsercore/transport": "0.2.13",
         "zod": "^4.4.3"
     },
     "engines": {
