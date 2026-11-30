@@ -6,14 +6,6 @@
 
 HTTP/2 framing over any duplex byte stream.
 
-## Install
-
-```sh
-npm install @browsercore/http2
-```
-
-Requires Node.js 26 or newer.
-
 ## Responsibility
 
 Frame parsing/serialization, HPACK header compression, stream lifecycle
@@ -28,6 +20,14 @@ a test double.
 - TCP, DNS, or sockets
 - HTTP/1.1
 - Browser fingerprints
+
+## Install
+
+```sh
+npm install @browsercore/http2
+```
+
+Requires Node.js 26 or newer.
 
 ## Public API
 
