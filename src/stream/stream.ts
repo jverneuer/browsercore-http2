@@ -388,6 +388,22 @@ export interface StreamManagerDeps {
 }
 
 /**
+ * A send window at or below this value cannot transmit. RFC 9113 §6.9.2 lets
+ * SETTINGS_INITIAL_WINDOW_SIZE shrink a live stream window below zero, and the
+ * sender must not send flow-controlled frames until WINDOW_UPDATE makes the
+ * window positive again.
+ */
+const SEND_WINDOW_EXHAUSTED = 0;
+
+/**
+ * True when a stream's send window blocks draining — at zero and across the
+ * negative range a SETTINGS_INITIAL_WINDOW_SIZE decrease can produce.
+ */
+function isSendWindowExhausted(window: FlowControlWindow): boolean {
+    return window.size <= SEND_WINDOW_EXHAUSTED;
+}
+
+/**
  * Create a stream manager. `sendFrame` is the callback for serialized frame I/O
  * — the manager never touches the transport directly.
  *
@@ -548,7 +564,7 @@ export function createStreamManager(
             if (connectionSendWindow <= 0) {
                 return;
             }
-            if (stream.localWindow.size <= 0) {
+            if (isSendWindowExhausted(stream.localWindow)) {
                 return;
             }
             const cap = Math.min(maxFrameSize, connectionSendWindow, stream.localWindow.size);

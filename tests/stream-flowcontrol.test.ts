@@ -173,6 +173,34 @@ describe("INITIAL_WINDOW_SIZE delta on existing streams", () => {
         mgr.dispatch(SETTINGS({ [0x4]: 32_768 }));
         expect(stream.localWindow.size).toBe(32_768);
     });
+
+    it("tracks a negative stream window and withholds DATA until WINDOW_UPDATE restores it (RFC 9113 §6.9.2)", () => {
+        const cap = new FrameCapture();
+        const mgr = createStreamManager(cap.sendFrame.bind(cap));
+        // Shrink the stream window to 100, then consume all of it so the window
+        // reaches zero while the connection window still has room.
+        mgr.dispatch(SETTINGS({ [0x4]: 100 }));
+        const stream = mgr.openStream() as ManagedStream;
+        mgr.sendData(stream.id, new Uint8Array(100).fill(0x61), false);
+        expect(stream.localWindow.size).toBe(0);
+        const sentBefore = cap.dataBytes();
+
+        // Lowering INITIAL_WINDOW_SIZE shifts every live stream window by -90,
+        // driving this one to -90. RFC 9113 §6.9.2 requires the sender to track
+        // that negative state and not transmit until WINDOW_UPDATE lifts it.
+        mgr.dispatch(SETTINGS({ [0x4]: 10 }));
+        expect(stream.localWindow.size).toBe(-90);
+
+        mgr.sendData(stream.id, new Uint8Array(50).fill(0x62), false);
+        expect(cap.dataBytes()).toBe(sentBefore);
+        expect(stream.sendQueue.length).toBe(50);
+
+        // A WINDOW_UPDATE that makes the window positive again resumes draining.
+        mgr.applyWindowUpdate(stream.id, 100);
+        expect(stream.localWindow.size).toBe(0); // -90 + 100 = 10, 10 drained
+        expect(stream.sendQueue.length).toBe(40);
+        expect(cap.dataBytes()).toBe(sentBefore + 10);
+    });
 });
 
 describe("drainSendQueue — connection-window exhaustion", () => {

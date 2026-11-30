@@ -12,7 +12,8 @@ the intended behavior lives in the types — never in tribal knowledge or hidden
 
 ## 1. Strict compiler — never relax it
 
-This repo's `tsconfig.json` sets the strict flags directly:
+This repo's `tsconfig.json` inherits the strict flags from `@browsercore/dev`
+(`tsconfig.build.base.json` → `tsconfig.base.json`):
 
 ```json
 {
