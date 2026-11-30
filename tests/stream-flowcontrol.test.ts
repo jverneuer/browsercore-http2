@@ -173,6 +173,7 @@ describe("INITIAL_WINDOW_SIZE delta on existing streams", () => {
         mgr.dispatch(SETTINGS({ [0x4]: 32_768 }));
         expect(stream.localWindow.size).toBe(32_768);
     });
+
 });
 
 describe("drainSendQueue — connection-window exhaustion", () => {

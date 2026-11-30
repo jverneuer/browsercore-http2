@@ -1,6 +1,6 @@
 {
     "name": "@browsercore/http2",
-    "version": "0.2.21",
+    "version": "0.2.22",
     "description": "HTTP/2 framing over any duplex byte stream. No knowledge of TLS or TCP — only HPACK + framing.",
     "repository": {
         "type": "git",
@@ -39,6 +39,7 @@
         "test": "vitest run"
     },
     "devDependencies": {
+        "@browsercore/dev": "0.2.5",
         "@types/node": "^26.1.2",
         "@vitest/coverage-v8": "^4.1.10",
         "oxlint": "^1.76.0",
