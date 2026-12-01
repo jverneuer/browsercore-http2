@@ -1020,7 +1020,8 @@ describe("Fix 8: HEADERS frame PRIORITY flag", () => {
     }
 
     it("sets flags 0x25 and carries the 5-byte priority block when initialPriority is set", async () => {
-        // Chrome 131/140 oracle (DIVERGENCE_REPORT §3.5): the first HEADERS on
+        // Chrome 131/140 oracle (@browsercore/testing captures, README Provenance;
+        // settled in #34): the first HEADERS on
         // a stream carries flags 0x25 (END_STREAM | END_HEADERS | PRIORITY)
         // with priority { exclusive: 1, streamDependency: 0, weight: 256 } —
         // wire block 80 00 00 00 ff (logical weight 256 = wire byte 0xff).
