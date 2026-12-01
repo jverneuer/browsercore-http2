@@ -25,8 +25,9 @@
  * usable under load.
  *
  * Known limitations:
- *   - Request HEADERS are sent in a single frame (no CONTINUATION splitting).
- *     Real request header blocks are well under the 16 KiB max-frame size.
+ *   - Request HEADERS larger than the peer's current SETTINGS_MAX_FRAME_SIZE
+ *     are split across CONTINUATION frames (RFC 9113 §4.3); real request
+ *     header blocks are well under the 16 KiB default, so this rarely triggers.
  *   - Server push is decoded and surfaced via the `"push"` / `"pushResponse"`
  *     stream-manager events but is not exposed through the `Http2Connection`
  *     interface (the interface is fixed and has no push API).
@@ -189,6 +190,56 @@ function validateInitialPriority(priority: PriorityFields): void {
             "a 31-bit unsigned integer",
         );
     }
+}
+
+/** Size of the 5-byte priority block a HEADERS frame carries under the PRIORITY flag (RFC 9113 §6.2). */
+const HEADERS_PRIORITY_BLOCK_BYTES = 5;
+
+/**
+ * Payload budget of the FIRST frame in a header-block sequence: the peer's
+ * current SETTINGS_MAX_FRAME_SIZE minus the fields that only the HEADERS
+ * frame physically carries (the Pad Length byte plus its padding octets, and
+ * the 5-byte priority block). Floored at 1 so no configuration can produce a
+ * zero-progress fragment loop.
+ */
+function firstHeaderFragmentCapacity(
+    maxFrameSize: number,
+    priority: PriorityFields | undefined,
+    padding: number | undefined,
+): number {
+    const reservedBytes =
+        (priority === undefined ? 0 : HEADERS_PRIORITY_BLOCK_BYTES) +
+        (padding === undefined ? 0 : 1 + padding);
+    return Math.max(maxFrameSize - reservedBytes, 1);
+}
+
+/**
+ * Fragment an ALREADY-ENCODED HPACK field block into frame-sized pieces for
+ * HEADERS + CONTINUATION (RFC 9113 §4.3).
+ *
+ * The block is split at arbitrary octet boundaries — legal because field
+ * blocks are defined as a contiguous octet sequence across frames — and the
+ * encoder is never re-run: re-encoding would emit a different representation
+ * for the same headers (HPACK is stateful and the decision depends on what
+ * was already emitted). The first fragment fills {@link firstFrameCapacity};
+ * every subsequent fragment fills {@link continuationFrameCapacity} except
+ * the last, which carries the remainder.
+ */
+function fragmentHeaderBlock(
+    encoded: Uint8Array,
+    firstFrameCapacity: number,
+    continuationFrameCapacity: number,
+): [Uint8Array, ...Uint8Array[]] {
+    const fragments: [Uint8Array, ...Uint8Array[]] = [
+        encoded.subarray(0, Math.min(firstFrameCapacity, encoded.length)),
+    ];
+    let offset = firstFrameCapacity;
+    while (offset < encoded.length) {
+        const end = Math.min(offset + continuationFrameCapacity, encoded.length);
+        fragments.push(encoded.subarray(offset, end));
+        offset = end;
+    }
+    return fragments;
 }
 
 /**
@@ -642,7 +693,18 @@ export class Http2ConnectionImpl implements Http2Connection {
 
     // --- frame I/O -------------------------------------------------------------
 
-    /** Encode request pseudo-headers + headers and send a HEADERS frame. */
+    /**
+     * Encode request pseudo-headers + headers and send them as one HEADERS
+     * frame, or — when the already-encoded block exceeds the peer's current
+     * SETTINGS_MAX_FRAME_SIZE — as HEADERS followed by CONTINUATION frames
+     * (RFC 9113 §4.2/§4.3).
+     *
+     * Only the HEADERS frame carries END_STREAM, PADDED/PRIORITY fields, and
+     * the first field-block fragment; every following CONTINUATION carries
+     * exactly one more fragment, and only the last sets END_HEADERS. Padding
+     * and priority are counted against the FIRST frame's payload budget
+     * because they physically sit in it (RFC 9113 §6.2 layout).
+     */
     private sendHeaders(streamId: Http2StreamId, req: Http2Request, endStream: boolean): void {
         const headers = this.buildRequestHeaders(req);
         const block: readonly HeaderField[] = [...headers].map(([name, value]) => ({
@@ -653,30 +715,47 @@ export class Http2ConnectionImpl implements Http2Connection {
         // The connection-scoped encoder: its dynamic-table size updates and
         // insert state persist across this connection's requests.
         const encoded = this.hpackEncoder.encode(block);
-        // END_HEADERS (0x4) always set; END_STREAM (0x1) when there is no body.
-        // PRIORITY (0x20) only when initialPriority is configured — the frame
-        // serializer then prefixes the 5-byte priority block to the header
-        // block (RFC 7540 §6.2). Absent → bare HEADERS (backwards compatible).
-        // PADDED (0x8) only when headersPadding is configured — the serializer
-        // then writes the Pad Length byte first and the zero octets after the
-        // block (RFC 9113 §6.2). Chrome 131/140 sends neither padding nor a
-        // PADDED flag, so Chrome-mirroring configs leave both off.
         const priority = this.initialPriority;
         const padding = this.headersPadding;
-        const flags = 0x4
-            | (endStream ? 0x1 : 0)
-            | (priority === undefined ? 0 : 0x20)
-            | (padding === undefined ? 0 : 0x8);
+        const fragments = fragmentHeaderBlock(
+            encoded,
+            firstHeaderFragmentCapacity(this.manager.maxFrameSize, priority, padding),
+            this.manager.maxFrameSize,
+        );
+        // END_HEADERS (0x4) only on the LAST frame of the sequence; END_STREAM
+        // (0x1) belongs to the HEADERS frame. PRIORITY (0x20) only when
+        // initialPriority is configured — the serializer then prefixes the
+        // 5-byte priority block to the header block (RFC 7540 §6.2). Absent →
+        // bare HEADERS (backwards compatible). PADDED (0x8) only when
+        // headersPadding is configured — the serializer then writes the Pad
+        // Length byte first and the zero octets after the block (RFC 9113
+        // §6.2). Chrome 131/140 sends neither padding nor a PADDED flag, so
+        // Chrome-mirroring configs leave both off.
+        const [first, ...continuationFragments] = fragments;
+        const split = continuationFragments.length > 0;
         this.sendFrame({
             type: FrameType.HEADERS,
-            flags,
+            flags: (split ? 0 : 0x4)
+                | (endStream ? 0x1 : 0)
+                | (priority === undefined ? 0 : 0x20)
+                | (padding === undefined ? 0 : 0x8),
             streamId,
-            endHeaders: true,
+            endHeaders: !split,
             endStream,
             padded: padding !== undefined,
             ...(priority === undefined ? {} : { priority }),
             ...(padding === undefined ? {} : { padLength: padding }),
-            payload: encoded,
+            payload: first,
+        });
+        continuationFragments.forEach((fragment, index) => {
+            const last = index === continuationFragments.length - 1;
+            this.sendFrame({
+                type: FrameType.CONTINUATION,
+                flags: last ? 0x4 : 0,
+                streamId,
+                endHeaders: last,
+                payload: fragment,
+            });
         });
     }
 

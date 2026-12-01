@@ -98,6 +98,15 @@ export interface StreamManager {
     /** Effective peer MAX_CONCURRENT_STREAMS (updated via SETTINGS). */
     readonly maxConcurrentStreams: number;
 
+    /**
+     * Peer-advertised maximum frame payload size (SETTINGS_MAX_FRAME_SIZE,
+     * RFC 9113 §4.2/§6.5.2), clamped to the RFC 9113 range and updated by
+     * every inbound SETTINGS frame. Outbound framing reads it when a header
+     * block must be split across CONTINUATION frames, so the split point
+     * tracks the peer's CURRENT settings rather than the connection preface.
+     */
+    readonly maxFrameSize: number;
+
     /** Reject every in-flight request with `error` and close all streams. */
     abortAll(error: Error): void;
 
@@ -1019,6 +1028,9 @@ export function createStreamManager(
         abortAll,
         get maxConcurrentStreams(): number {
             return maxConcurrentStreams;
+        },
+        get maxFrameSize(): number {
+            return maxFrameSize;
         },
         // EventProvider delegation — forwards the manager's public event
         // contract to the private internal emitter. The emitter is structural

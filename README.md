@@ -191,8 +191,13 @@ fragment.
 Where it stops: this package sends no PRIORITY_UPDATE frames and no
 SETTINGS_DEPRECATE_HTTP2_PRIORITIES (id 9), so nothing negotiates the HEADERS
 priority block away. RFC 9218-style extended priority is not implemented.
-Header blocks are never split across CONTINUATION frames, so the priority
-block is always in the single HEADERS frame.
+A header block larger than the peer's current `SETTINGS_MAX_FRAME_SIZE` is
+split across CONTINUATION frames (RFC 9113 §4.2/§4.3): the priority block,
+padding, and `END_STREAM` stay on the HEADERS frame, each CONTINUATION carries
+the next fragment of the already-encoded HPACK block, and only the last sets
+`END_HEADERS`. The split follows the peer's live setting, so a later SETTINGS
+frame raising or lowering `MAX_FRAME_SIZE` changes where the next request
+splits.
 
 ## Preface PING (opt-in Chrome-style connection check)
 
