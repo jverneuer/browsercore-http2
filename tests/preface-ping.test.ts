@@ -460,8 +460,15 @@ describe("preface PING (opt-in Chrome-style connection check)", () => {
         expect(err.idleMs).toBe(100);
         expect(err.hungMs).toBe(200);
         await tick();
-        // Teardown wrote nothing further — the wire ends at PING + HEADERS.
-        expect(seen.length).toBe(2);
+        // Teardown emits its best-effort GOAWAY before ending the connection:
+        // the last processed stream (1) and INTERNAL_ERROR for a peer this
+        // endpoint itself declared dead (RFC 9113 §6.8).
+        expect(seen.length).toBe(3);
+        expect(seen[2]).toMatchObject({
+            type: FrameType.GOAWAY,
+            lastStreamId: 1 as Http2StreamId,
+            errorCode: 0x2,
+        });
         // The FATAL path also removes the pingAck listener (same rule as close).
         expect(conn.manager.listenerCount("pingAck")).toBe(0);
         // The dead connection refuses new work with the closed-connection error.

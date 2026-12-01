@@ -10,7 +10,7 @@
 import { describe, expect, it } from "vitest";
 import { serializeFrame, parseFrame, parseFrameHeader } from "../src/frame/frame.js";
 import { FRAME_HEADER_LENGTH } from "../src/frame/frame.js";
-import { FrameParseError } from "../src/errors.js";
+import { FrameParseError, FrameSizeError } from "../src/errors.js";
 import type { Frame, Http2StreamId } from "../src/types.js";
 import { FrameType } from "../src/types.js";
 
@@ -176,9 +176,131 @@ describe("SETTINGS frame", () => {
         expect(s[0x1]).toBe(4096);
         expect(s[0x3]).toBe(100);
     });
+
+    it("rejects a non-ACK SETTINGS payload whose length is not a multiple of 6", () => {
+        // RFC 9113 §6.5: a length other than a multiple of 6 octets is a
+        // FRAME_SIZE_ERROR connection error. The old decoder silently ignored
+        // the trailing bytes and accepted the frame.
+        for (const length of [1, 5, 7]) {
+            const parsed = (): unknown =>
+                parseFrame(rawWireFrame(FrameType.SETTINGS, 0, 0, new Uint8Array(length)));
+            expect(parsed).toThrow(FrameSizeError);
+            try {
+                parsed();
+            } catch (err) {
+                expect(err).toBeInstanceOf(FrameSizeError);
+                expect((err as FrameSizeError).kind).toBe("FrameSizeError");
+                expect((err as FrameSizeError).flags & 0x1).toBe(0);
+                expect((err as FrameSizeError).payloadLength).toBe(length);
+            }
+        }
+    });
+
+    it("rejects a SETTINGS ACK that carries a payload", () => {
+        // RFC 9113 §6.5: an ACK with a length other than 0 is a
+        // FRAME_SIZE_ERROR connection error.
+        const parsed = (): unknown =>
+            parseFrame(rawWireFrame(FrameType.SETTINGS, 0x1, 0, new Uint8Array(6)));
+        expect(parsed).toThrow(FrameSizeError);
+        try {
+            parsed();
+        } catch (err) {
+            expect((err as FrameSizeError).kind).toBe("FrameSizeError");
+            expect((err as FrameSizeError).flags & 0x1).toBe(1);
+            expect((err as FrameSizeError).payloadLength).toBe(6);
+            expect((err as FrameSizeError).errorCode).toBe(0x6);
+        }
+    });
 });
 
+/** Hand-build a raw frame; the typed serializer cannot express every wire shape under test. */
+function rawWireFrame(type: number, flags: number, streamId: number, payload: Uint8Array): Uint8Array {
+    const out = new Uint8Array(FRAME_HEADER_LENGTH + payload.length);
+    const view = new DataView(out.buffer);
+    view.setUint8(0, (payload.length >>> 16) & 0xff);
+    view.setUint8(1, (payload.length >>> 8) & 0xff);
+    view.setUint8(2, payload.length & 0xff);
+    view.setUint8(3, type);
+    view.setUint8(4, flags);
+    view.setUint32(5, streamId & 0x7fffffff);
+    out.set(payload, FRAME_HEADER_LENGTH);
+    return out;
+}
+
 describe("PUSH_PROMISE frame", () => {
+    it("strips PADDED padding so the payload is the bare header block fragment", () => {
+        // RFC 9113 §6.10 payload: [Pad Length (8)][promised stream id (4)]
+        // [field block fragment][padding]. The decoder must recover the same
+        // `payload`/`promisedStreamId` values a non-padded frame carries.
+        const promised = ID(2);
+        const fragment = new Uint8Array([0xbe]);
+        const padLength = 3;
+        const wirePayload = new Uint8Array(1 + 4 + fragment.length + padLength);
+        wirePayload[0] = padLength;
+        new DataView(wirePayload.buffer).setUint32(1, promised & 0x7fffffff);
+        wirePayload.set(fragment, 5);
+        const parsed = parseFrame(
+            rawWireFrame(FrameType.PUSH_PROMISE, 0x4 | 0x8, 1, wirePayload),
+        );
+        expect(parsed.type).toBe(FrameType.PUSH_PROMISE);
+        if (parsed.type === FrameType.PUSH_PROMISE) {
+            expect(parsed.promisedStreamId).toBe(promised);
+            expect(parsed.payload).toEqual(fragment);
+            expect(parsed.padded).toBe(true);
+            expect(parsed.endHeaders).toBe(true);
+        }
+    });
+
+    it("rejects a PADDED PUSH_PROMISE whose Pad Length consumes the whole payload", () => {
+        // Mirrors the HEADERS rule (RFC 9113 §6.2/§6.6): a Pad Length equal
+        // to or greater than the payload length leaves no field block and is
+        // a PROTOCOL_ERROR connection error.
+        const wirePayload = new Uint8Array([1]); // padLength 1 >= payload length 1
+        expect(() => parseFrame(rawWireFrame(FrameType.PUSH_PROMISE, 0x8, 1, wirePayload))).toThrow(
+            FrameParseError,
+        );
+        // An empty PADDED payload carries no Pad Length byte at all, which
+        // satisfies the same condition (0 >= 0).
+        expect(() => parseFrame(rawWireFrame(FrameType.PUSH_PROMISE, 0x8, 1, new Uint8Array(0)))).toThrow(
+            FrameParseError,
+        );
+    });
+
+    it("rejects a padded PUSH_PROMISE whose promised-stream-id is cut short", () => {
+        // After the pad byte and trailing padding are stripped, fewer than 4
+        // octets must remain for the promised stream id; RFC 9113 §4.2 makes
+        // that a FRAME_SIZE_ERROR. Reading on anyway would silently consume
+        // padding octets as id bytes (the defect under test).
+        const filler = 0xab;
+        for (const [length, pad] of [[5, 4], [6, 4], [7, 4], [8, 4]] as const) {
+            const wirePayload = new Uint8Array(length).fill(filler);
+            wirePayload[0] = pad;
+            let caught: unknown;
+            try {
+                parseFrame(rawWireFrame(FrameType.PUSH_PROMISE, 0x8, 1, wirePayload));
+            } catch (err) {
+                caught = err;
+            }
+            expect(caught).toBeInstanceOf(FrameSizeError);
+            expect((caught as FrameSizeError).kind).toBe("FrameSizeError");
+            expect((caught as FrameSizeError).errorCode).toBe(0x6);
+        }
+        // A non-padded payload shorter than the id field is the same error.
+        expect(() =>
+            parseFrame(rawWireFrame(FrameType.PUSH_PROMISE, 0x4, 1, new Uint8Array(3)))
+        ).toThrow(FrameSizeError);
+        // Boundary: exactly 4 octets survive the strip — accepted and decoded.
+        const promised = ID(2);
+        const boundary = new Uint8Array(9);
+        boundary[0] = 4;
+        new DataView(boundary.buffer).setUint32(1, promised & 0x7fffffff);
+        const parsed = parseFrame(rawWireFrame(FrameType.PUSH_PROMISE, 0x8, 1, boundary));
+        if (parsed.type === FrameType.PUSH_PROMISE) {
+            expect(parsed.promisedStreamId).toBe(promised);
+            expect(parsed.payload).toEqual(new Uint8Array(0));
+        }
+    });
+
     it("round-trips a PUSH_PROMISE frame with a promised stream id", () => {
         // PUSH_PROMISE wire payload is the 4-byte promised stream id followed by
         // the header-block fragment. serializePayload returns payload as-is, so

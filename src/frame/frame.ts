@@ -8,7 +8,7 @@
 
 import { FrameType, type Frame, type Http2SettingsKey, type Http2SettingsMap, type Http2StreamId, type PriorityFields, type SettingsFrame } from "../types.js";
 import { assertNever, generateHttp2GreaseValue } from "../utils.js";
-import { FrameParseError } from "../errors.js";
+import { FrameParseError, FrameSizeError } from "../errors.js";
 import { validateFrameType } from "../schemas.js";
 
 /** The fixed 9-byte HTTP/2 frame header length. */
@@ -76,6 +76,9 @@ function concatPayloads(a: Uint8Array, b: Uint8Array): Uint8Array {
  * The maximum value of the HEADERS Pad Length field — one byte (RFC 9113 §6.2).
  */
 export const MAX_HEADERS_PAD_LENGTH = 255;
+
+/** Size of the fixed promised-stream-id field every PUSH_PROMISE carries (RFC 9113 §6.6). */
+const PROMISED_STREAM_ID_BYTES = 4;
 
 /**
  * The maximum value of the priority Weight field — one byte. The encoding is
@@ -339,6 +342,25 @@ function decodeFrame(type: number, flags: number, streamId: Http2StreamId, paylo
                 errorCode: new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0),
             };
         case FrameType.SETTINGS: {
+            // RFC 9113 §6.5: a non-ACK SETTINGS payload MUST be a multiple of
+            // 6 octets, and an ACK MUST be empty. Either violation is a
+            // FRAME_SIZE_ERROR connection error; silently ignoring the trailing
+            // bytes would let a malformed frame through as if it were valid.
+            const ack = (flags & 0x1) !== 0;
+            if (ack && payload.length > 0) {
+                throw new FrameSizeError(
+                    payload.length,
+                    flags,
+                    "the SETTINGS rule that an ACK payload is empty",
+                );
+            }
+            if (!ack && payload.length % 6 !== 0) {
+                throw new FrameSizeError(
+                    payload.length,
+                    flags,
+                    "the SETTINGS rule that a payload is a multiple of 6 octets",
+                );
+            }
             const settings: Record<number, number> = {};
             const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
             for (let i = 0; i + 6 <= payload.length; i += 6) {
@@ -350,21 +372,57 @@ function decodeFrame(type: number, flags: number, streamId: Http2StreamId, paylo
                 type: validType,
                 flags,
                 streamId: 0 as Http2StreamId,
-                ack: (flags & 0x1) !== 0,
+                ack,
                 settings,
             };
         }
-        case FrameType.PUSH_PROMISE:
+        case FrameType.PUSH_PROMISE: {
+            // Wire payload layout (RFC 9113 §6.6): [Pad Length (8)] when the
+            // PADDED flag is set, then the 4-byte promised stream id, the field
+            // block fragment, and finally `padLength` zero octets. Strip
+            // padding FIRST so `payload` is always the bare field block
+            // fragment downstream HPACK decoding expects — the same invariant
+            // the HEADERS decoder establishes.
+            let body = payload;
+            if ((flags & 0x8) !== 0) {
+                const padLengthField = payload[0] ?? 0;
+                // RFC 9113 §6.6 carries the same rule as §6.2 HEADERS: a Pad
+                // Length that consumes the whole payload (or leaves nothing
+                // for even the promised-stream-id field) is a connection error
+                // of type PROTOCOL_ERROR.
+                if (padLengthField >= payload.length) {
+                    throw new FrameParseError(0, {
+                        cause: new Error(
+                            `PUSH_PROMISE Pad Length ${padLengthField} consumes the whole ${payload.length}-byte payload`,
+                        ),
+                    });
+                }
+                body = payload.subarray(1, payload.length - padLengthField);
+            }
+            // A stripped body shorter than the fixed id field must be rejected
+            // rather than read on: a subarray keeps the whole backing buffer,
+            // so a bare DataView would silently consume padding octets as id
+            // bytes (RFC 9113 §4.2/§6.6 FRAME_SIZE_ERROR).
+            if (body.length < PROMISED_STREAM_ID_BYTES) {
+                throw new FrameSizeError(
+                    body.length,
+                    flags,
+                    "the PUSH_PROMISE rule that the promised stream id follows the pad length",
+                );
+            }
             return {
                 type: validType,
                 flags,
                 streamId,
                 endHeaders: (flags & 0x4) !== 0,
                 padded: (flags & 0x8) !== 0,
-                promisedStreamId: (new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0) &
-                    0x7fffffff) as Http2StreamId,
-                payload: payload.slice(4),
+                promisedStreamId: (
+                    new DataView(body.buffer, body.byteOffset, PROMISED_STREAM_ID_BYTES).getUint32(0) &
+                    0x7fffffff
+                ) as Http2StreamId,
+                payload: body.slice(PROMISED_STREAM_ID_BYTES),
             };
+        }
         case FrameType.PING:
             return {
                 type: validType,

@@ -72,6 +72,7 @@ await conn.close();
 | `OnResponseHeaders` | type | Callback fired once when a request's response HEADERS decoded |
 | `FlowControlError` | class | Send exceeded window |
 | `FrameParseError` | class | Malformed frame |
+| `FrameSizeError` | class | A frame payload violates an RFC 9113 length rule: SETTINGS not a multiple of 6 / ACK non-empty (§6.5), or a mandatory field that does not fit after padding is stripped, e.g. PUSH_PROMISE's promised-stream-id (§4.2); carries `payloadLength`/`flags`/`rule`, `kind: "FrameSizeError"` |
 | `SettingsAckTimeoutError` | class | SETTINGS ACK timed out |
 | `Http2PingTimeoutError` | class | Preface PING drew no read within `hungMs`; connection presumed dead (`kind: "PingTimeout"`, carries `idleMs`/`hungMs`) |
 | `InvalidOptionError` | class | An option value is invalid (raised at connect, before any byte is written) |
@@ -98,7 +99,7 @@ await conn.close();
 | `HeaderField` / `HeaderBlock` / `DecodedHeaderPair` | types | HPACK field, header block, and ordered decoded pair |
 | `DecodedHeaders` / `DecodedHeadersImpl` | interface + class | Response header container: last-wins flat `ReadonlyMap` view plus `getHeaderValues(name)` (every value, wire order) |
 | `createStreamManager()` | function | Stream lifecycle, flow control and HPACK decode hub |
-| `Http2Stream` / `StreamManager` / `StreamManagerDeps` | interfaces | The stream-manager surface and its injected deps |
+| `Http2Stream` / `StreamManager` / `StreamManagerDeps` | interfaces | The stream-manager surface and its injected deps (`StreamManager` also exposes the live `maxConcurrentStreams`, `maxFrameSize`, and `lastClientStreamId`) |
 | `DataFrame` / `HeadersFrame` / `PriorityFrame` / `RstStreamFrame` / `SettingsFrame` / `PushPromiseFrame` / `PingFrame` / `GoawayFrame` / `WindowUpdateFrame` / `ContinuationFrame` / `BaseFrame` | types | The typed frame variants behind `Frame` |
 | `Clock` / `TimerHandle` | re-export | The canonical `@browsercore/contracts` time contracts |
 | `systemClock` | const | Default `Clock`: the platform globals |
@@ -183,16 +184,21 @@ padding. The knob exists for profiles whose own captures declare padding.
 
 A frame with either flag is serialized in RFC 9113 §6.2 order:
 `[Pad Length][priority block][field block fragment][padding]`. Inbound PADDED
-HEADERS are decoded with the padding stripped; a Pad Length that consumes
-the whole payload is rejected as `FrameParseError` (RFC 9113 §6.2
-PROTOCOL_ERROR), so a decoded `payload` is always the bare header block
-fragment.
+HEADERS and PUSH_PROMISE frames are decoded with the padding stripped; a Pad
+Length that consumes the whole payload is rejected as `FrameParseError`
+(RFC 9113 §6.2/§6.6 PROTOCOL_ERROR), so a decoded `payload` is always the bare
+header block fragment.
 
 Where it stops: this package sends no PRIORITY_UPDATE frames and no
 SETTINGS_DEPRECATE_HTTP2_PRIORITIES (id 9), so nothing negotiates the HEADERS
 priority block away. RFC 9218-style extended priority is not implemented.
-Header blocks are never split across CONTINUATION frames, so the priority
-block is always in the single HEADERS frame.
+A header block larger than the peer's current `SETTINGS_MAX_FRAME_SIZE` is
+split across CONTINUATION frames (RFC 9113 §4.2/§4.3): the priority block,
+padding, and `END_STREAM` stay on the HEADERS frame, each CONTINUATION carries
+the next fragment of the already-encoded HPACK block, and only the last sets
+`END_HEADERS`. The split follows the peer's live setting, so a later SETTINGS
+frame raising or lowering `MAX_FRAME_SIZE` changes where the next request
+splits.
 
 ## Preface PING (opt-in Chrome-style connection check)
 
@@ -313,6 +319,16 @@ frame decoder, which reads fixed-width fields without per-type length
 validation) is re-raised as `FrameParseError` with the original error as
 `cause`, so an untyped error never escapes the package's fatal path.
 
+The fatal teardown itself first writes a best-effort `GOAWAY` (RFC 9113 §6.8)
+carrying the highest client stream id this connection opened and the error
+code mapped from the failure: `FRAME_SIZE_ERROR` when a frame is too small for
+its mandatory fields or a SETTINGS payload length is invalid (RFC 9113 §4.2),
+`PROTOCOL_ERROR` for any other explicit framing violation (for example a
+HEADERS Pad Length that consumes the whole payload), `COMPRESSION_ERROR` for
+an HPACK failure, `INTERNAL_ERROR` otherwise. The send is best-effort — if the
+transport is already gone, the write is swallowed and the real error still
+reaches the caller.
+
 | Trigger | Rejection | How to match |
 | --- | --- | --- |
 | Peer `RST_STREAM` on the stream (stream-local; the connection survives) | `RstStreamError`, `kind: "RstStreamError"`, carries `streamId` and the frame's `errorCode` | `instanceof` / `kind` |
@@ -320,6 +336,7 @@ validation) is re-raised as `FrameParseError` with the original error as
 | Opt-in `prefacePing` hung check drains the connection | `Http2PingTimeoutError`, `kind: "PingTimeout"`, carries `idleMs`/`hungMs` | `instanceof` / `kind` |
 | Transport failure (socket error, reset, close) through the fatal path | **The underlying transport error, un-wrapped**: a plain `Error`, NOT an `Http2Error`, carrying NO `kind`. Match by `instanceof Error` plus message/identity | not an `Http2Error` |
 | Malformed inbound frame: payload fails frame decoding (e.g. truncated `RST_STREAM`/`PING`/`WINDOW_UPDATE` payload) or an untyped dispatch failure (fatal path) | `FrameParseError`, `kind: "FrameParseError"`; when the decoder raised a raw error (e.g. `RangeError` from a truncated payload) the original error is preserved as `cause` | `instanceof` / `kind` |
+| A frame payload violates its length rule: inbound SETTINGS not a multiple of 6 or ACK non-empty (§6.5), or a PUSH_PROMISE whose promised-stream-id is cut off by padding (§4.2) | `FrameSizeError`, `kind: "FrameSizeError"`, carries `payloadLength`/`flags`/`rule`; connection error, torn down with GOAWAY(FRAME_SIZE_ERROR) | `instanceof` / `kind` |
 | Undecodable HPACK block (fatal dispatch error) | `HpackError`, `kind: "HpackError"`; defined in this package (`hpack/error.ts`, re-exported by the `hpack` barrel but not by the package barrel) and NOT an `Http2Error` subclass, passed through as-is | match by `kind` |
 | `request()` on a closing/closed connection | `ConnectionClosedError`, or `GoawayReceivedError` when a GOAWAY had been received | `instanceof` / `kind` |
 

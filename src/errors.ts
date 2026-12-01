@@ -20,7 +20,8 @@ export type Http2ErrorKind =
     | "ConnectionClosedError"
     | "StreamClosedError"
     | "MalformedHeadersError"
-    | "ResponseHeadersHookError";
+    | "ResponseHeadersHookError"
+    | "FrameSizeError";
 
 /** Base class for all HTTP/2 errors. */
 export class Http2Error extends Error {
@@ -109,6 +110,37 @@ export class FrameParseError extends Http2Error {
         this.name = "FrameParseError";
         this.offset = offset;
         this.cause = options?.cause;
+    }
+}
+
+/**
+ * A frame payload violated an RFC 9113 length rule: a SETTINGS payload that
+ * is not a multiple of 6 octets, a SETTINGS ACK carrying a payload, or a
+ * frame whose mandatory fixed-width fields do not fit (e.g. a PUSH_PROMISE
+ * promised-stream-id cut off by padding). All are connection errors of type
+ * FRAME_SIZE_ERROR, so the fatal path tears the connection down with this
+ * typed error.
+ */
+export class FrameSizeError extends Http2Error {
+    public override readonly kind = "FrameSizeError" as const;
+    /**
+     * The measured length that broke the rule, in octets — the whole payload
+     * for SETTINGS, the post-padding body for a stripped PUSH_PROMISE.
+     */
+    public readonly payloadLength: number;
+    /** The offending frame's flags byte (distinguishes e.g. SETTINGS ACK). */
+    public readonly flags: number;
+    /** Which length rule was violated (diagnostics; match on `kind`). */
+    public readonly rule: string;
+    /** The RFC 9113 §7 code this maps to on the wire. */
+    public readonly errorCode = 0x6 as const;
+
+    constructor(payloadLength: number, flags: number, rule: string) {
+        super(`frame payload of ${payloadLength} octets violates ${rule} (RFC 9113 FRAME_SIZE_ERROR)`);
+        this.name = "FrameSizeError";
+        this.payloadLength = payloadLength;
+        this.flags = flags;
+        this.rule = rule;
     }
 }
 
