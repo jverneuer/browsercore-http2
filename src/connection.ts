@@ -66,6 +66,7 @@ import {
     GoawayReceivedError,
     ConnectionClosedError,
     FrameParseError,
+    FrameSizeError,
     Http2Error,
     Http2PingTimeoutError,
     InvalidOptionError,
@@ -199,6 +200,7 @@ const HEADERS_PRIORITY_BLOCK_BYTES = 5;
 const GOAWAY_PROTOCOL_ERROR = 0x1;
 const GOAWAY_INTERNAL_ERROR = 0x2;
 const GOAWAY_COMPRESSION_ERROR = 0x9;
+const GOAWAY_FRAME_SIZE_ERROR = 0x6;
 
 /**
  * Payload budget of the FIRST frame in a header-block sequence: the peer's
@@ -1091,10 +1093,11 @@ function toWirePseudoName(name: string): string {
  * Map a fatal-path error to the HTTP/2 error code its GOAWAY carries
  * (RFC 9113 §7). Only the failure classes that actually reach the fatal path
  * get a specific code: an HPACK decode/dispatch failure is a COMPRESSION_ERROR,
- * a frame the decoder could not parse is a PROTOCOL_ERROR, and everything else
- * (transport failure, preface-ping timeout, a locally raised typed error) is
- * INTERNAL_ERROR — the connection is closing because this endpoint failed, not
- * because the peer sent a bad frame.
+ * a frame the decoder could not parse is a PROTOCOL_ERROR, an invalid SETTINGS
+ * length is a FRAME_SIZE_ERROR, and everything else (transport failure,
+ * preface-ping timeout, a locally raised typed error) is INTERNAL_ERROR — the
+ * connection is closing because this endpoint failed, not because the peer
+ * sent a bad frame.
  */
 function goawayErrorCode(err: Error): number {
     if (err instanceof HpackError) {
@@ -1102,6 +1105,9 @@ function goawayErrorCode(err: Error): number {
     }
     if (err instanceof FrameParseError) {
         return GOAWAY_PROTOCOL_ERROR;
+    }
+    if (err instanceof FrameSizeError) {
+        return GOAWAY_FRAME_SIZE_ERROR;
     }
     return GOAWAY_INTERNAL_ERROR;
 }

@@ -8,7 +8,7 @@
 
 import { FrameType, type Frame, type Http2SettingsKey, type Http2SettingsMap, type Http2StreamId, type PriorityFields, type SettingsFrame } from "../types.js";
 import { assertNever, generateHttp2GreaseValue } from "../utils.js";
-import { FrameParseError } from "../errors.js";
+import { FrameParseError, FrameSizeError } from "../errors.js";
 import { validateFrameType } from "../schemas.js";
 
 /** The fixed 9-byte HTTP/2 frame header length. */
@@ -339,6 +339,17 @@ function decodeFrame(type: number, flags: number, streamId: Http2StreamId, paylo
                 errorCode: new DataView(payload.buffer, payload.byteOffset, payload.byteLength).getUint32(0),
             };
         case FrameType.SETTINGS: {
+            // RFC 9113 §6.5: a non-ACK SETTINGS payload MUST be a multiple of
+            // 6 octets, and an ACK MUST be empty. Either violation is a
+            // FRAME_SIZE_ERROR connection error; silently ignoring the trailing
+            // bytes would let a malformed frame through as if it were valid.
+            const ack = (flags & 0x1) !== 0;
+            if (ack && payload.length > 0) {
+                throw new FrameSizeError(payload.length, true);
+            }
+            if (!ack && payload.length % 6 !== 0) {
+                throw new FrameSizeError(payload.length, false);
+            }
             const settings: Record<number, number> = {};
             const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
             for (let i = 0; i + 6 <= payload.length; i += 6) {
@@ -350,7 +361,7 @@ function decodeFrame(type: number, flags: number, streamId: Http2StreamId, paylo
                 type: validType,
                 flags,
                 streamId: 0 as Http2StreamId,
-                ack: (flags & 0x1) !== 0,
+                ack,
                 settings,
             };
         }

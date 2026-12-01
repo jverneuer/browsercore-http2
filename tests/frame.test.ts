@@ -10,7 +10,7 @@
 import { describe, expect, it } from "vitest";
 import { serializeFrame, parseFrame, parseFrameHeader } from "../src/frame/frame.js";
 import { FRAME_HEADER_LENGTH } from "../src/frame/frame.js";
-import { FrameParseError } from "../src/errors.js";
+import { FrameParseError, FrameSizeError } from "../src/errors.js";
 import type { Frame, Http2StreamId } from "../src/types.js";
 import { FrameType } from "../src/types.js";
 
@@ -175,6 +175,40 @@ describe("SETTINGS frame", () => {
         const s = (parsed as { settings: Record<number, number> }).settings;
         expect(s[0x1]).toBe(4096);
         expect(s[0x3]).toBe(100);
+    });
+
+    it("rejects a non-ACK SETTINGS payload whose length is not a multiple of 6", () => {
+        // RFC 9113 §6.5: a length other than a multiple of 6 octets is a
+        // FRAME_SIZE_ERROR connection error. The old decoder silently ignored
+        // the trailing bytes and accepted the frame.
+        for (const length of [1, 5, 7]) {
+            const parsed = (): unknown =>
+                parseFrame(rawWireFrame(FrameType.SETTINGS, 0, 0, new Uint8Array(length)));
+            expect(parsed).toThrow(FrameSizeError);
+            try {
+                parsed();
+            } catch (err) {
+                expect(err).toBeInstanceOf(FrameSizeError);
+                expect((err as FrameSizeError).kind).toBe("FrameSizeError");
+                expect((err as FrameSizeError).ack).toBe(false);
+                expect((err as FrameSizeError).payloadLength).toBe(length);
+            }
+        }
+    });
+
+    it("rejects a SETTINGS ACK that carries a payload", () => {
+        // RFC 9113 §6.5: an ACK with a length other than 0 is a
+        // FRAME_SIZE_ERROR connection error.
+        const parsed = (): unknown =>
+            parseFrame(rawWireFrame(FrameType.SETTINGS, 0x1, 0, new Uint8Array(6)));
+        expect(parsed).toThrow(FrameSizeError);
+        try {
+            parsed();
+        } catch (err) {
+            expect((err as FrameSizeError).kind).toBe("FrameSizeError");
+            expect((err as FrameSizeError).ack).toBe(true);
+            expect((err as FrameSizeError).errorCode).toBe(0x6);
+        }
     });
 });
 

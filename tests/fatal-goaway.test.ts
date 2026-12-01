@@ -16,7 +16,7 @@ import { createMockEventProvider } from "./test-helpers.js";
 import { connectHttp2 } from "../src/connection.js";
 import { parseFrame, parseFrameHeader, serializeFrame, FRAME_HEADER_LENGTH } from "../src/frame/frame.js";
 import { HpackError } from "../src/hpack/error.js";
-import { FrameParseError } from "../src/errors.js";
+import { FrameParseError, FrameSizeError } from "../src/errors.js";
 import { FrameType, type Frame, type Http2Request, type Http2StreamId } from "../src/types.js";
 
 const ID = (n: number): Http2StreamId => n as Http2StreamId;
@@ -226,5 +226,16 @@ describe("fatal teardown emits a best-effort GOAWAY first", () => {
         });
         expect(outcome.rejection).toBeInstanceOf(HpackError);
         expectFatalGoaway(outcome, 0x9); // COMPRESSION_ERROR
+    });
+
+    it("writes GOAWAY(FRAME_SIZE_ERROR, lastStreamId=1) before closing on an invalid SETTINGS length", async () => {
+        // RFC 9113 §6.5: a non-ACK SETTINGS payload that is not a multiple of
+        // 6 octets is a FRAME_SIZE_ERROR connection error.
+        const outcome = await driveFatal({
+            malformed: rawFrame(0x4, 0, 0, new Uint8Array(5)),
+            label: "malformed SETTINGS length",
+        });
+        expect(outcome.rejection).toBeInstanceOf(FrameSizeError);
+        expectFatalGoaway(outcome, 0x6); // FRAME_SIZE_ERROR
     });
 });

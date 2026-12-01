@@ -20,7 +20,8 @@ export type Http2ErrorKind =
     | "ConnectionClosedError"
     | "StreamClosedError"
     | "MalformedHeadersError"
-    | "ResponseHeadersHookError";
+    | "ResponseHeadersHookError"
+    | "FrameSizeError";
 
 /** Base class for all HTTP/2 errors. */
 export class Http2Error extends Error {
@@ -109,6 +110,33 @@ export class FrameParseError extends Http2Error {
         this.name = "FrameParseError";
         this.offset = offset;
         this.cause = options?.cause;
+    }
+}
+
+/**
+ * A SETTINGS frame had an invalid payload length (RFC 9113 §6.5): a non-ACK
+ * payload that is not a multiple of 6 octets, or an ACK carrying any payload
+ * at all. Both are a connection error of type FRAME_SIZE_ERROR, so the fatal
+ * path tears the connection down with this typed error.
+ */
+export class FrameSizeError extends Http2Error {
+    public override readonly kind = "FrameSizeError" as const;
+    /** The offending payload length in octets. */
+    public readonly payloadLength: number;
+    /** Whether the frame carried the ACK flag. */
+    public readonly ack: boolean;
+    /** The RFC 9113 §7 code this maps to on the wire. */
+    public readonly errorCode = 0x6 as const;
+
+    constructor(payloadLength: number, ack: boolean) {
+        super(
+            ack
+                ? `SETTINGS ACK carries a non-empty ${payloadLength}-byte payload (FRAME_SIZE_ERROR)`
+                : `SETTINGS payload length ${payloadLength} is not a multiple of 6 octets (FRAME_SIZE_ERROR)`,
+        );
+        this.name = "FrameSizeError";
+        this.payloadLength = payloadLength;
+        this.ack = ack;
     }
 }
 

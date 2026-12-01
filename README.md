@@ -72,6 +72,7 @@ await conn.close();
 | `OnResponseHeaders` | type | Callback fired once when a request's response HEADERS decoded |
 | `FlowControlError` | class | Send exceeded window |
 | `FrameParseError` | class | Malformed frame |
+| `FrameSizeError` | class | SETTINGS payload length not a multiple of 6, or an ACK with a non-empty payload (RFC 9113 §6.5 FRAME_SIZE_ERROR; carries `payloadLength`/`ack`, `kind: "FrameSizeError"`) |
 | `SettingsAckTimeoutError` | class | SETTINGS ACK timed out |
 | `Http2PingTimeoutError` | class | Preface PING drew no read within `hungMs`; connection presumed dead (`kind: "PingTimeout"`, carries `idleMs`/`hungMs`) |
 | `InvalidOptionError` | class | An option value is invalid (raised at connect, before any byte is written) |
@@ -321,9 +322,10 @@ validation) is re-raised as `FrameParseError` with the original error as
 The fatal teardown itself first writes a best-effort `GOAWAY` (RFC 9113 §6.8)
 carrying the highest client stream id this connection opened and the error
 code mapped from the failure: `PROTOCOL_ERROR` for a frame the decoder could
-not parse, `COMPRESSION_ERROR` for an HPACK failure, `INTERNAL_ERROR`
-otherwise. The send is best-effort — if the transport is already gone, the
-write is swallowed and the real error still reaches the caller.
+not parse, `FRAME_SIZE_ERROR` for an invalid SETTINGS payload length,
+`COMPRESSION_ERROR` for an HPACK failure, `INTERNAL_ERROR` otherwise. The
+send is best-effort — if the transport is already gone, the write is swallowed
+and the real error still reaches the caller.
 
 | Trigger | Rejection | How to match |
 | --- | --- | --- |
@@ -332,6 +334,7 @@ write is swallowed and the real error still reaches the caller.
 | Opt-in `prefacePing` hung check drains the connection | `Http2PingTimeoutError`, `kind: "PingTimeout"`, carries `idleMs`/`hungMs` | `instanceof` / `kind` |
 | Transport failure (socket error, reset, close) through the fatal path | **The underlying transport error, un-wrapped**: a plain `Error`, NOT an `Http2Error`, carrying NO `kind`. Match by `instanceof Error` plus message/identity | not an `Http2Error` |
 | Malformed inbound frame: payload fails frame decoding (e.g. truncated `RST_STREAM`/`PING`/`WINDOW_UPDATE` payload) or an untyped dispatch failure (fatal path) | `FrameParseError`, `kind: "FrameParseError"`; when the decoder raised a raw error (e.g. `RangeError` from a truncated payload) the original error is preserved as `cause` | `instanceof` / `kind` |
+| Inbound SETTINGS with a length that is not a multiple of 6, or an ACK carrying a payload | `FrameSizeError`, `kind: "FrameSizeError"`, carries `payloadLength`/`ack`; connection error per RFC 9113 §6.5 | `instanceof` / `kind` |
 | Undecodable HPACK block (fatal dispatch error) | `HpackError`, `kind: "HpackError"`; defined in this package (`hpack/error.ts`, re-exported by the `hpack` barrel but not by the package barrel) and NOT an `Http2Error` subclass, passed through as-is | match by `kind` |
 | `request()` on a closing/closed connection | `ConnectionClosedError`, or `GoawayReceivedError` when a GOAWAY had been received | `instanceof` / `kind` |
 

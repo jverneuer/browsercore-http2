@@ -11,6 +11,7 @@ export {
     ConnectionClosedError,
     FlowControlError,
     FrameParseError,
+    FrameSizeError,
     GoawayReceivedError,
     Http2Error,
     Http2PingTimeoutError,
