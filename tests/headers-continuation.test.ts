@@ -144,6 +144,29 @@ describe("outbound HEADERS splitting across CONTINUATION", () => {
         }
     });
 
+    it("delivers a padded, prioritized oversized HEADERS sequence to a real h2 peer", async () => {
+        // The PADDED/PRIORITY fields sit in the HEADERS frame only; a real
+        // nghttp2 peer must still reassemble the split block.
+        const server = await LoopbackH2Server.start();
+        const transport = await connectLoopbackTls(server.port);
+        const conn = await connectHttp2({
+            transport,
+            crypto: testCrypto,
+            events: createMockEventProvider(),
+            headersPadding: 16,
+            initialPriority: { exclusive: true, streamDependency: ID(0), weight: 255 },
+        });
+
+        try {
+            const res = await conn.request(bigCookieRequest());
+            expect(res.statusCode).toBe(200);
+            expect(server.requests[0]?.headers.get("cookie")).toBe(BIG_COOKIE_VALUE);
+        } finally {
+            await conn.close();
+            await server.close();
+        }
+    });
+
     it("splits the already-encoded block at the peer's advertised 16384 limit", async () => {
         const block = expectedBlock(BIG_COOKIE_VALUE);
         expect(block.length).toBeGreaterThan(16_384);
