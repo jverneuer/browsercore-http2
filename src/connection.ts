@@ -1093,21 +1093,26 @@ function toWirePseudoName(name: string): string {
  * Map a fatal-path error to the HTTP/2 error code its GOAWAY carries
  * (RFC 9113 §7). Only the failure classes that actually reach the fatal path
  * get a specific code: an HPACK decode/dispatch failure is a COMPRESSION_ERROR,
- * a frame the decoder could not parse is a PROTOCOL_ERROR, an invalid SETTINGS
- * length is a FRAME_SIZE_ERROR, and everything else (transport failure,
- * preface-ping timeout, a locally raised typed error) is INTERNAL_ERROR — the
- * connection is closing because this endpoint failed, not because the peer
- * sent a bad frame.
+ * a frame that is too small for its mandatory fields is a FRAME_SIZE_ERROR
+ * (RFC 9113 §4.2), an explicit framing violation such as a HEADERS Pad Length
+ * that consumes the whole payload is a PROTOCOL_ERROR, and everything else
+ * (transport failure, preface-ping timeout, a locally raised typed error) is
+ * INTERNAL_ERROR — the connection is closing because this endpoint failed, not
+ * because the peer sent a bad frame.
  */
 function goawayErrorCode(err: Error): number {
     if (err instanceof HpackError) {
         return GOAWAY_COMPRESSION_ERROR;
     }
-    if (err instanceof FrameParseError) {
-        return GOAWAY_PROTOCOL_ERROR;
-    }
     if (err instanceof FrameSizeError) {
         return GOAWAY_FRAME_SIZE_ERROR;
+    }
+    if (err instanceof FrameParseError) {
+        // A RangeError cause is the decoder reading a fixed-width field past
+        // the end of the payload: the frame was too SMALL, which RFC 9113
+        // §4.2 classifies as FRAME_SIZE_ERROR. Every other decode failure is
+        // an explicit protocol rule, hence PROTOCOL_ERROR.
+        return err.cause instanceof RangeError ? GOAWAY_FRAME_SIZE_ERROR : GOAWAY_PROTOCOL_ERROR;
     }
     return GOAWAY_INTERNAL_ERROR;
 }

@@ -199,12 +199,24 @@ function expectFatalGoaway(outcome: FatalOutcome, errorCode: number): void {
 }
 
 describe("fatal teardown emits a best-effort GOAWAY first", () => {
-    it("writes GOAWAY(PROTOCOL_ERROR, lastStreamId=1) before closing on a frame-decode failure", async () => {
-        // Truncated RST_STREAM (declared length 2): the decoder throws, the
-        // fatal path normalises to FrameParseError.
+    it("writes GOAWAY(FRAME_SIZE_ERROR, lastStreamId=1) before closing on a truncated frame", async () => {
+        // Truncated RST_STREAM (declared length 2): the decoder reads a
+        // fixed-width field past the payload, which RFC 9113 §4.2 classifies
+        // as FRAME_SIZE_ERROR, not PROTOCOL_ERROR.
         const outcome = await driveFatal({
             malformed: rawFrame(0x3, 0, 1, new Uint8Array(2)),
             label: "truncated RST_STREAM",
+        });
+        expect(outcome.rejection).toBeInstanceOf(FrameParseError);
+        expectFatalGoaway(outcome, 0x6); // FRAME_SIZE_ERROR
+    });
+
+    it("writes GOAWAY(PROTOCOL_ERROR, lastStreamId=1) before closing on a genuine framing violation", async () => {
+        // RFC 9113 §6.2: a HEADERS Pad Length that consumes the whole payload
+        // is explicitly a PROTOCOL_ERROR — distinct from a merely short frame.
+        const outcome = await driveFatal({
+            malformed: rawFrame(0x1, 0x8, 1, new Uint8Array([1])), // PADDED, padLength 1 >= length 1
+            label: "HEADERS Pad Length violation",
         });
         expect(outcome.rejection).toBeInstanceOf(FrameParseError);
         expectFatalGoaway(outcome, 0x1); // PROTOCOL_ERROR
