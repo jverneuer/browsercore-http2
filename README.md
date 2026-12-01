@@ -72,7 +72,7 @@ await conn.close();
 | `OnResponseHeaders` | type | Callback fired once when a request's response HEADERS decoded |
 | `FlowControlError` | class | Send exceeded window |
 | `FrameParseError` | class | Malformed frame |
-| `FrameSizeError` | class | SETTINGS payload length not a multiple of 6, or an ACK with a non-empty payload (RFC 9113 §6.5 FRAME_SIZE_ERROR; carries `payloadLength`/`ack`, `kind: "FrameSizeError"`) |
+| `FrameSizeError` | class | A frame payload violates an RFC 9113 length rule: SETTINGS not a multiple of 6 / ACK non-empty (§6.5), or a mandatory field that does not fit after padding is stripped, e.g. PUSH_PROMISE's promised-stream-id (§4.2); carries `payloadLength`/`flags`/`rule`, `kind: "FrameSizeError"` |
 | `SettingsAckTimeoutError` | class | SETTINGS ACK timed out |
 | `Http2PingTimeoutError` | class | Preface PING drew no read within `hungMs`; connection presumed dead (`kind: "PingTimeout"`, carries `idleMs`/`hungMs`) |
 | `InvalidOptionError` | class | An option value is invalid (raised at connect, before any byte is written) |

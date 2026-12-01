@@ -190,7 +190,7 @@ describe("SETTINGS frame", () => {
             } catch (err) {
                 expect(err).toBeInstanceOf(FrameSizeError);
                 expect((err as FrameSizeError).kind).toBe("FrameSizeError");
-                expect((err as FrameSizeError).ack).toBe(false);
+                expect((err as FrameSizeError).flags & 0x1).toBe(0);
                 expect((err as FrameSizeError).payloadLength).toBe(length);
             }
         }
@@ -206,7 +206,8 @@ describe("SETTINGS frame", () => {
             parsed();
         } catch (err) {
             expect((err as FrameSizeError).kind).toBe("FrameSizeError");
-            expect((err as FrameSizeError).ack).toBe(true);
+            expect((err as FrameSizeError).flags & 0x1).toBe(1);
+            expect((err as FrameSizeError).payloadLength).toBe(6);
             expect((err as FrameSizeError).errorCode).toBe(0x6);
         }
     });
@@ -263,6 +264,41 @@ describe("PUSH_PROMISE frame", () => {
         expect(() => parseFrame(rawWireFrame(FrameType.PUSH_PROMISE, 0x8, 1, new Uint8Array(0)))).toThrow(
             FrameParseError,
         );
+    });
+
+    it("rejects a padded PUSH_PROMISE whose promised-stream-id is cut short", () => {
+        // After the pad byte and trailing padding are stripped, fewer than 4
+        // octets must remain for the promised stream id; RFC 9113 §4.2 makes
+        // that a FRAME_SIZE_ERROR. Reading on anyway would silently consume
+        // padding octets as id bytes (the defect under test).
+        const filler = 0xab;
+        for (const [length, pad] of [[5, 4], [6, 4], [7, 4], [8, 4]] as const) {
+            const wirePayload = new Uint8Array(length).fill(filler);
+            wirePayload[0] = pad;
+            let caught: unknown;
+            try {
+                parseFrame(rawWireFrame(FrameType.PUSH_PROMISE, 0x8, 1, wirePayload));
+            } catch (err) {
+                caught = err;
+            }
+            expect(caught).toBeInstanceOf(FrameSizeError);
+            expect((caught as FrameSizeError).kind).toBe("FrameSizeError");
+            expect((caught as FrameSizeError).errorCode).toBe(0x6);
+        }
+        // A non-padded payload shorter than the id field is the same error.
+        expect(() =>
+            parseFrame(rawWireFrame(FrameType.PUSH_PROMISE, 0x4, 1, new Uint8Array(3)))
+        ).toThrow(FrameSizeError);
+        // Boundary: exactly 4 octets survive the strip — accepted and decoded.
+        const promised = ID(2);
+        const boundary = new Uint8Array(9);
+        boundary[0] = 4;
+        new DataView(boundary.buffer).setUint32(1, promised & 0x7fffffff);
+        const parsed = parseFrame(rawWireFrame(FrameType.PUSH_PROMISE, 0x8, 1, boundary));
+        if (parsed.type === FrameType.PUSH_PROMISE) {
+            expect(parsed.promisedStreamId).toBe(promised);
+            expect(parsed.payload).toEqual(new Uint8Array(0));
+        }
     });
 
     it("round-trips a PUSH_PROMISE frame with a promised stream id", () => {
