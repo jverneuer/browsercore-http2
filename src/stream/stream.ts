@@ -107,6 +107,13 @@ export interface StreamManager {
      */
     readonly maxFrameSize: number;
 
+    /**
+     * Highest client-initiated (odd) stream id opened on this connection, or
+     * `0` when none was. This is the `last-stream-id` a client MUST put in a
+     * GOAWAY (RFC 9113 §6.8) — pushed streams are even ids and never counted.
+     */
+    readonly lastClientStreamId: number;
+
     /** Reject every in-flight request with `error` and close all streams. */
     abortAll(error: Error): void;
 
@@ -464,6 +471,8 @@ export function createStreamManager(
 
     /** Next client-initiated (odd) stream id. */
     let nextStreamId = 1;
+    /** Highest client-initiated stream id opened so far (0 = none). */
+    let lastClientStreamId = 0;
 
     // --- frame I/O helpers -----------------------------------------------------
 
@@ -958,6 +967,7 @@ export function createStreamManager(
 
     function openStream(): Http2Stream {
         const id = nextStreamId as Http2StreamId;
+        lastClientStreamId = id;
         nextStreamId += 2;
         // Guard against 31-bit overflow: wrap back to a small odd id. (Practically
         // unreachable: ~2^30 concurrent client streams.)
@@ -1031,6 +1041,9 @@ export function createStreamManager(
         },
         get maxFrameSize(): number {
             return maxFrameSize;
+        },
+        get lastClientStreamId(): number {
+            return lastClientStreamId;
         },
         // EventProvider delegation — forwards the manager's public event
         // contract to the private internal emitter. The emitter is structural

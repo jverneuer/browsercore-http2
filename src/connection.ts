@@ -195,6 +195,11 @@ function validateInitialPriority(priority: PriorityFields): void {
 /** Size of the 5-byte priority block a HEADERS frame carries under the PRIORITY flag (RFC 9113 §6.2). */
 const HEADERS_PRIORITY_BLOCK_BYTES = 5;
 
+/** RFC 9113 §7 error codes used in the fatal-path GOAWAY. */
+const GOAWAY_PROTOCOL_ERROR = 0x1;
+const GOAWAY_INTERNAL_ERROR = 0x2;
+const GOAWAY_COMPRESSION_ERROR = 0x9;
+
 /**
  * Payload budget of the FIRST frame in a header-block sequence: the peer's
  * current SETTINGS_MAX_FRAME_SIZE minus the fields that only the HEADERS
@@ -890,6 +895,22 @@ export class Http2ConnectionImpl implements Http2Connection {
             return;
         }
         this.closing = true;
+        // Best-effort GOAWAY before teardown (RFC 9113 §6.8): the peer learns
+        // which stream we last processed and WHY the connection is going away,
+        // instead of seeing a bare transport close. A failed write must never
+        // mask the real error, so the send is swallowed like `close()`'s.
+        try {
+            this.sendFrame({
+                type: FrameType.GOAWAY,
+                flags: 0,
+                streamId: 0 as Http2StreamId,
+                lastStreamId: this.manager.lastClientStreamId as Http2StreamId,
+                errorCode: goawayErrorCode(err),
+                debugData: EMPTY_BYTES,
+            });
+        } catch {
+            // best-effort
+        }
         // Reject any pending SETTINGS-ACK wait so the caller sees the REAL
         // error (e.g. TLS AEAD decryption failure) immediately — not a masked
         // SettingsAckTimeoutError after the full 5-second timeout window.
@@ -1064,6 +1085,25 @@ export class Http2ConnectionImpl implements Http2Connection {
  */
 function toWirePseudoName(name: string): string {
     return name.startsWith(":") ? name : `:${name}`;
+}
+
+/**
+ * Map a fatal-path error to the HTTP/2 error code its GOAWAY carries
+ * (RFC 9113 §7). Only the failure classes that actually reach the fatal path
+ * get a specific code: an HPACK decode/dispatch failure is a COMPRESSION_ERROR,
+ * a frame the decoder could not parse is a PROTOCOL_ERROR, and everything else
+ * (transport failure, preface-ping timeout, a locally raised typed error) is
+ * INTERNAL_ERROR — the connection is closing because this endpoint failed, not
+ * because the peer sent a bad frame.
+ */
+function goawayErrorCode(err: Error): number {
+    if (err instanceof HpackError) {
+        return GOAWAY_COMPRESSION_ERROR;
+    }
+    if (err instanceof FrameParseError) {
+        return GOAWAY_PROTOCOL_ERROR;
+    }
+    return GOAWAY_INTERNAL_ERROR;
 }
 
 /**

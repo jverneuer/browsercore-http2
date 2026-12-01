@@ -318,6 +318,13 @@ frame decoder, which reads fixed-width fields without per-type length
 validation) is re-raised as `FrameParseError` with the original error as
 `cause`, so an untyped error never escapes the package's fatal path.
 
+The fatal teardown itself first writes a best-effort `GOAWAY` (RFC 9113 §6.8)
+carrying the highest client stream id this connection opened and the error
+code mapped from the failure: `PROTOCOL_ERROR` for a frame the decoder could
+not parse, `COMPRESSION_ERROR` for an HPACK failure, `INTERNAL_ERROR`
+otherwise. The send is best-effort — if the transport is already gone, the
+write is swallowed and the real error still reaches the caller.
+
 | Trigger | Rejection | How to match |
 | --- | --- | --- |
 | Peer `RST_STREAM` on the stream (stream-local; the connection survives) | `RstStreamError`, `kind: "RstStreamError"`, carries `streamId` and the frame's `errorCode` | `instanceof` / `kind` |
