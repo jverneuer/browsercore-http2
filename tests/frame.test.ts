@@ -178,7 +178,59 @@ describe("SETTINGS frame", () => {
     });
 });
 
+/** Hand-build a raw frame; the typed serializer cannot express every wire shape under test. */
+function rawWireFrame(type: number, flags: number, streamId: number, payload: Uint8Array): Uint8Array {
+    const out = new Uint8Array(FRAME_HEADER_LENGTH + payload.length);
+    const view = new DataView(out.buffer);
+    view.setUint8(0, (payload.length >>> 16) & 0xff);
+    view.setUint8(1, (payload.length >>> 8) & 0xff);
+    view.setUint8(2, payload.length & 0xff);
+    view.setUint8(3, type);
+    view.setUint8(4, flags);
+    view.setUint32(5, streamId & 0x7fffffff);
+    out.set(payload, FRAME_HEADER_LENGTH);
+    return out;
+}
+
 describe("PUSH_PROMISE frame", () => {
+    it("strips PADDED padding so the payload is the bare header block fragment", () => {
+        // RFC 9113 §6.10 payload: [Pad Length (8)][promised stream id (4)]
+        // [field block fragment][padding]. The decoder must recover the same
+        // `payload`/`promisedStreamId` values a non-padded frame carries.
+        const promised = ID(2);
+        const fragment = new Uint8Array([0xbe]);
+        const padLength = 3;
+        const wirePayload = new Uint8Array(1 + 4 + fragment.length + padLength);
+        wirePayload[0] = padLength;
+        new DataView(wirePayload.buffer).setUint32(1, promised & 0x7fffffff);
+        wirePayload.set(fragment, 5);
+        const parsed = parseFrame(
+            rawWireFrame(FrameType.PUSH_PROMISE, 0x4 | 0x8, 1, wirePayload),
+        );
+        expect(parsed.type).toBe(FrameType.PUSH_PROMISE);
+        if (parsed.type === FrameType.PUSH_PROMISE) {
+            expect(parsed.promisedStreamId).toBe(promised);
+            expect(parsed.payload).toEqual(fragment);
+            expect(parsed.padded).toBe(true);
+            expect(parsed.endHeaders).toBe(true);
+        }
+    });
+
+    it("rejects a PADDED PUSH_PROMISE whose Pad Length consumes the whole payload", () => {
+        // Mirrors the HEADERS rule (RFC 9113 §6.2/§6.6): a Pad Length equal
+        // to or greater than the payload length leaves no field block and is
+        // a PROTOCOL_ERROR connection error.
+        const wirePayload = new Uint8Array([1]); // padLength 1 >= payload length 1
+        expect(() => parseFrame(rawWireFrame(FrameType.PUSH_PROMISE, 0x8, 1, wirePayload))).toThrow(
+            FrameParseError,
+        );
+        // An empty PADDED payload carries no Pad Length byte at all, which
+        // satisfies the same condition (0 >= 0).
+        expect(() => parseFrame(rawWireFrame(FrameType.PUSH_PROMISE, 0x8, 1, new Uint8Array(0)))).toThrow(
+            FrameParseError,
+        );
+    });
+
     it("round-trips a PUSH_PROMISE frame with a promised stream id", () => {
         // PUSH_PROMISE wire payload is the 4-byte promised stream id followed by
         // the header-block fragment. serializePayload returns payload as-is, so

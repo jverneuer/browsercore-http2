@@ -354,17 +354,40 @@ function decodeFrame(type: number, flags: number, streamId: Http2StreamId, paylo
                 settings,
             };
         }
-        case FrameType.PUSH_PROMISE:
+        case FrameType.PUSH_PROMISE: {
+            // Wire payload layout (RFC 9113 §6.6): [Pad Length (8)] when the
+            // PADDED flag is set, then the 4-byte promised stream id, the field
+            // block fragment, and finally `padLength` zero octets. Strip
+            // padding FIRST so `payload` is always the bare field block
+            // fragment downstream HPACK decoding expects — the same invariant
+            // the HEADERS decoder establishes.
+            let body = payload;
+            if ((flags & 0x8) !== 0) {
+                const padLengthField = payload[0] ?? 0;
+                // RFC 9113 §6.6 carries the same rule as §6.2 HEADERS: a Pad
+                // Length that consumes the whole payload (or leaves nothing
+                // for even the promised-stream-id field) is a connection error
+                // of type PROTOCOL_ERROR.
+                if (padLengthField >= payload.length) {
+                    throw new FrameParseError(0, {
+                        cause: new Error(
+                            `PUSH_PROMISE Pad Length ${padLengthField} consumes the whole ${payload.length}-byte payload`,
+                        ),
+                    });
+                }
+                body = payload.subarray(1, payload.length - padLengthField);
+            }
             return {
                 type: validType,
                 flags,
                 streamId,
                 endHeaders: (flags & 0x4) !== 0,
                 padded: (flags & 0x8) !== 0,
-                promisedStreamId: (new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0) &
+                promisedStreamId: (new DataView(body.buffer, body.byteOffset, 4).getUint32(0) &
                     0x7fffffff) as Http2StreamId,
-                payload: payload.slice(4),
+                payload: body.slice(4),
             };
+        }
         case FrameType.PING:
             return {
                 type: validType,

@@ -183,10 +183,10 @@ padding. The knob exists for profiles whose own captures declare padding.
 
 A frame with either flag is serialized in RFC 9113 §6.2 order:
 `[Pad Length][priority block][field block fragment][padding]`. Inbound PADDED
-HEADERS are decoded with the padding stripped; a Pad Length that consumes
-the whole payload is rejected as `FrameParseError` (RFC 9113 §6.2
-PROTOCOL_ERROR), so a decoded `payload` is always the bare header block
-fragment.
+HEADERS and PUSH_PROMISE frames are decoded with the padding stripped; a Pad
+Length that consumes the whole payload is rejected as `FrameParseError`
+(RFC 9113 §6.2/§6.6 PROTOCOL_ERROR), so a decoded `payload` is always the bare
+header block fragment.
 
 Where it stops: this package sends no PRIORITY_UPDATE frames and no
 SETTINGS_DEPRECATE_HTTP2_PRIORITIES (id 9), so nothing negotiates the HEADERS
